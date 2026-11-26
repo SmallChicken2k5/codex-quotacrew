@@ -33,6 +33,7 @@ from codex_account_manager.codex.status import normalize_turn_status
 from codex_account_manager.core.errors import (
     AppServerError,
     ConnectionNotReadyError,
+    DesktopUnloadedHistoryError,
     NativeOperationRejectedError,
 )
 
@@ -93,13 +94,24 @@ def read_snapshot(data: dict, thread_id: str) -> dict:
             "Desktop conversation schema is not supported by this version of QuotaCrew."
         )
     thread = data.get("thread")
-    turns = data.get("turns")
     if (
         not isinstance(thread, dict)
         or thread.get("id") != thread_id
         or thread.get("kind") != "codex"
         or thread.get("hostId") != "local"
-        or not isinstance(turns, list)
+    ):
+        raise AppServerError("Desktop conversation identity could not be verified.")
+    turns = data.get("turns")
+    status = thread.get("status")
+    if (
+        turns == []
+        and isinstance(status, dict)
+        and status.get("type") == "notLoaded"
+        and status.get("activeFlags", []) == []
+    ):
+        raise DesktopUnloadedHistoryError("Desktop has not loaded this conversation's turns.")
+    if (
+        not isinstance(turns, list)
         or not turns
         or not isinstance(turns[0], dict)
         or not isinstance(turns[0].get("id"), str)
@@ -107,7 +119,7 @@ def read_snapshot(data: dict, thread_id: str) -> dict:
         or normalize_turn_status(turns[0].get("status"))
         not in {"inProgress", "completed", "failed", "interrupted"}
     ):
-        raise AppServerError("Desktop conversation identity could not be verified.")
+        raise AppServerError("Desktop conversation turn could not be verified.")
     return {**turns[0], "status": normalize_turn_status(turns[0].get("status"))}
 
 

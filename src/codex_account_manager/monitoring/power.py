@@ -16,7 +16,11 @@ from codex_account_manager.adapters.native_desktop import NativeDesktop, verifie
 from codex_account_manager.codex.status import normalize_turn_status
 from codex_account_manager.continuity.scan import thread_revision
 from codex_account_manager.continuity.tracking import WorkTracker, goal_signature
-from codex_account_manager.core.errors import IDEPipeNotFoundError, OwnerNotFoundError
+from codex_account_manager.core.errors import (
+    DesktopUnloadedHistoryError,
+    IDEPipeNotFoundError,
+    OwnerNotFoundError,
+)
 from codex_account_manager.core.paths import paths
 from codex_account_manager.domain.models import ProfileHealth
 from codex_account_manager.domain.states import QuotaState
@@ -210,7 +214,7 @@ class PowerChecks:
         # Shutdown must wait for fresh evidence instead of risking active work.
         return status is None or status not in _TERMINAL_STATUSES
 
-    async def conversations(self) -> list[tuple[str, str]]:
+    async def conversations(self, *, include_blocked: bool = False) -> list[tuple[str, str]]:
         adapter = CodexAppServer(paths.shared_codex_home, experimental=True)
         try:
             async with asyncio.timeout(15):
@@ -224,11 +228,19 @@ class PowerChecks:
                         try:
                             async with asyncio.timeout(3):
                                 turn = await self._turn(adapter, thread.id)
-                            if (
-                                turn
-                                and not turn.get("blocked")
-                                and normalize_turn_status(turn.get("status")) == "inProgress"
-                            ):
+                            if not turn or turn.get("blocked") or not turn.get("id"):
+                                continue
+                            status = normalize_turn_status(turn.get("status"))
+                            eligible = status == "inProgress"
+                            if include_blocked and status in _TERMINAL_STATUSES:
+                                goal = await adapter.get_goal(thread.id)
+                                eligible = bool(
+                                    goal
+                                    and goal.thread_id == thread.id
+                                    and goal.present
+                                    and goal.status == "blocked"
+                                )
+                            if eligible:
                                 choices[thread.id] = thread.title or thread.id[:12]
                         except Exception:
                             continue
@@ -258,9 +270,14 @@ class PowerChecks:
                         thread_id, require_inactive_writer=True
                     )
             else:
-                turn = await verified_desktop_turn(
-                    NativeDesktop(), adapter, thread_id, prefer_stored=True
-                )
+                try:
+                    turn = await verified_desktop_turn(
+                        NativeDesktop(), adapter, thread_id, prefer_stored=True
+                    )
+                except DesktopUnloadedHistoryError:
+                    turn = await adapter.verified_stored_turn(
+                        thread_id, require_inactive_writer=True
+                    )
         elif source in {"cli", "exec", "appServer"}:
             turn = await adapter.observed_turn(thread_id)
         elif source.startswith("subAgent") and source != "subAgentGuardian":
@@ -269,7 +286,9 @@ class PowerChecks:
             return None
         return turn if turn is not None else {"id": None, "status": "notStarted"}
 
-    async def work_target(self, thread_id: str) -> PowerTarget:
+    async def work_target(
+        self, thread_id: str, *, shutdown_if_blocked: bool = False
+    ) -> PowerTarget:
         adapter = CodexAppServer(paths.shared_codex_home, experimental=True)
         try:
             async with asyncio.timeout(15):
@@ -279,17 +298,27 @@ class PowerChecks:
                 if (
                     not turn
                     or turn.get("blocked")
-                    or normalize_turn_status(turn.get("status")) != "inProgress"
+                    or not turn.get("id")
                     or goal is None
+                    or goal.thread_id != thread_id
                 ):
-                    raise ValueError("Select a verified running conversation first.")
-                if goal.present and goal.status != "active":
-                    raise ValueError("Select a verified running conversation first.")
+                    raise ValueError("Could not verify the selected conversation.")
+                status = normalize_turn_status(turn.get("status"))
+                running = status == "inProgress" and (not goal.present or goal.status == "active")
+                blocked = (
+                    shutdown_if_blocked
+                    and status in _TERMINAL_STATUSES
+                    and goal.present
+                    and goal.status == "blocked"
+                )
+                if not (running or blocked):
+                    raise ValueError("Could not verify the selected conversation.")
                 return PowerTarget(
                     "work",
                     thread_id,
                     goal_signature(goal) if goal.present else None,
                     turn["id"],
+                    shutdown_if_blocked=shutdown_if_blocked and goal.present,
                 )
         finally:
             await adapter.aclose()

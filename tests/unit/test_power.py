@@ -95,6 +95,44 @@ async def test_shutdown_choices_exclude_internal_history_without_truncating_root
     assert [tid for tid, _ in choices] == ["1001"]
 
 
+async def test_already_blocked_goal_can_be_selected_and_armed_only_with_opt_in(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from codex_account_manager.monitoring import power
+    from tests.fakes import FakeAppServer
+    from tests.integration.test_limit_continuation import _thread
+
+    threads = [
+        replace(_thread(tid, i), source="cli")
+        for i, tid in enumerate(("running", "blocked", "paused", "limited", "finished"))
+    ]
+    server = FakeAppServer(threads=threads)
+    server.observed_turn = AsyncMock(
+        side_effect=lambda tid: {
+            "id": "turn",
+            "status": "inProgress" if tid == "running" else "completed",
+        }
+    )
+    statuses = {"blocked": "blocked", "paused": "paused", "limited": "usageLimited"}
+    server.get_goal = AsyncMock(
+        side_effect=lambda tid: GoalInfo(tid, "goal", statuses.get(tid), tid in statuses)
+    )
+    monkeypatch.setattr(power, "CodexAppServer", lambda *_a, **_k: server)
+    checks = power.PowerChecks(None)
+
+    assert {tid for tid, _ in await checks.conversations()} == {"running"}
+    assert {tid for tid, _ in await checks.conversations(include_blocked=True)} == {
+        "running",
+        "blocked",
+    }
+    target = await checks.work_target("blocked", shutdown_if_blocked=True)
+    assert target.thread_id == "blocked" and target.goal_signature and target.shutdown_if_blocked
+    assert not (await checks.work_target("running")).shutdown_if_blocked
+    for thread_id, opted_in in [("blocked", False), ("paused", True), ("limited", True)]:
+        with pytest.raises(ValueError):
+            await checks.work_target(thread_id, shutdown_if_blocked=opted_in)
+
+
 async def test_running_turn_disappearing_cannot_trigger_shutdown(migrated_db, monkeypatch):
     from unittest.mock import AsyncMock
 
@@ -146,6 +184,84 @@ async def test_stored_interruption_cannot_hide_live_desktop_work(migrated_db, mo
     assert not (await power.PowerChecks(accounts).check(target)).ready
     native.side_effect = ConnectionNotReadyError("synthetic unavailable desktop")
     assert not (await power.PowerChecks(accounts).check(target)).ready
+
+
+@pytest.mark.parametrize(
+    ("case", "uses_stored_history", "verifies_blocked_goal", "reason"),
+    [
+        ("unloaded", True, True, "selected goal is blocked"),
+        ("writer present", True, False, "Could not verify"),
+        ("active goal", True, False, "running jobs or active goals"),
+        ("active native turn", False, False, "running jobs or active goals"),
+        ("pending approval", False, False, "Could not verify"),
+        ("wrong identity", False, False, "Could not verify"),
+    ],
+)
+async def test_blocked_shutdown_verifies_unloaded_desktop_history(
+    migrated_db, monkeypatch, case, uses_stored_history, verifies_blocked_goal, reason
+):
+    from unittest.mock import AsyncMock
+
+    from codex_account_manager.adapters.native_desktop import NativeDesktop
+    from codex_account_manager.core.errors import AppServerError
+    from codex_account_manager.monitoring import power
+    from tests.fakes import FakeAppServer
+    from tests.integration.test_limit_continuation import _thread
+
+    selected = GoalInfo("selected", "original", "blocked", True)
+    other_status = "active" if case == "active goal" else None
+    goals = {
+        "selected": selected,
+        "older": GoalInfo(
+            "older", "other" if other_status else None, other_status, bool(other_status)
+        ),
+    }
+    server = FakeAppServer(
+        threads=[
+            replace(_thread("selected", 1), source="cli"),
+            replace(_thread("older", 2), source="vscode", status="notLoaded"),
+        ],
+        turns={"selected": {"id": "run", "status": "completed"}},
+    )
+    server.is_desktop_thread = AsyncMock(return_value=True)
+    server.get_goal = AsyncMock(side_effect=goals.__getitem__)
+    server.require_bounded_desktop_history = AsyncMock()
+    interrupted = {"id": "older-turn", "status": "interrupted"}
+
+    async def stored(_tid, *, require_inactive_writer=False):
+        if require_inactive_writer and case == "writer present":
+            raise AppServerError("The conversation writer could not be confirmed inactive.")
+        return interrupted
+
+    server.verified_stored_turn = AsyncMock(side_effect=stored)
+    status = {"type": "notLoaded"}
+    turns = []
+    if case == "active native turn":
+        status = {"type": "active"}
+        turns = [{"id": "older-turn", "status": "inProgress"}]
+    if case == "pending approval":
+        status["activeFlags"] = ["waitingOnApproval"]
+    thread = {
+        "id": "unrelated" if case == "wrong identity" else "older",
+        "kind": "codex",
+        "hostId": "local",
+        "status": status,
+    }
+    monkeypatch.setattr(
+        NativeDesktop, "call", AsyncMock(return_value={"thread": thread, "turns": turns})
+    )
+    monkeypatch.setattr(power, "CodexAppServer", lambda *_a, **_k: server)
+    target = PowerTarget(
+        "work", "selected", goal_signature(selected), "run", shutdown_if_blocked=True
+    )
+    evidence = await power.PowerChecks(None).check(target)
+    assert not evidence.ready
+    assert bool(evidence.blocked_identity) is verifies_blocked_goal
+    assert reason in evidence.reason
+    if uses_stored_history:
+        server.verified_stored_turn.assert_awaited_with("older", require_inactive_writer=True)
+    else:
+        server.verified_stored_turn.assert_awaited_once_with("older")
 
 
 async def test_shutdown_reads_ide_work_even_when_continuation_is_disabled(migrated_db, monkeypatch):

@@ -57,6 +57,10 @@ class NativeOperationRejectedError(AppServerError):
     """Desktop rejected an operation before returning a conversation snapshot."""
 
 
+class DesktopUnloadedHistoryError(AppServerError):
+    """Desktop confirmed the local thread is unloaded and returned no turns."""
+
+
 class ConnectionNotReadyError(AppServerError):
     """A read-only owner check could not connect before any continuation was sent."""
 

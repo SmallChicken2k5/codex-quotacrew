@@ -2953,6 +2953,38 @@ def test_cancelled_work_preparation_cannot_arm_a_plan(window, monkeypatch):
     assert widget.schedule_button.isEnabled() == (os.name == "nt")
 
 
+def test_blocked_shutdown_option_refreshes_and_verifies_the_selected_goal(window, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    from codex_account_manager.monitoring.power import PowerTarget
+
+    widget = window.power_view.controls
+    callbacks = []
+    target = PowerTarget("work", "blocked", "signature", "turn", shutdown_if_blocked=True)
+    choices = AsyncMock()
+    work_target = AsyncMock()
+    monkeypatch.setattr(widget.checks, "conversations", choices)
+    monkeypatch.setattr(widget.checks, "work_target", work_target)
+
+    def submit(coro, on_result=None, on_error=None):
+        coro.close()
+        callbacks.append(on_result)
+
+    monkeypatch.setattr(widget.runner, "submit", submit)
+    arm = Mock()
+    monkeypatch.setattr(widget, "arm", arm)
+    widget.mode_buttons.button(0).click()
+    widget.shutdown_if_blocked.setChecked(True)
+    callbacks.pop(0)([("running", "Running conversation")])
+    assert choices.call_args.kwargs == {"include_blocked": True}
+    callbacks.pop(0)([("blocked", "Blocked conversation")])
+    assert widget.conversation.currentData() == "blocked"
+    widget._schedule()
+    work_target.assert_called_once_with("blocked", shutdown_if_blocked=True)
+    callbacks.pop(0)(target)
+    arm.assert_called_once_with(target)
+
+
 @pytest.mark.parametrize(
     "locale,short,cross_year,full,checked_date",
     [

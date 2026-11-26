@@ -829,8 +829,13 @@ class CodexAppServer:
         paginated = thread.get("historyMode") == "paginated"
         if require_inactive_writer:
             status = thread.get("status")
-            if not paginated or not isinstance(status, dict) or status.get("type") != "notLoaded":
-                raise AppServerError("The IDE conversation is not confirmed unloaded.")
+            if (
+                not paginated
+                or not isinstance(status, dict)
+                or status.get("type") != "notLoaded"
+                or status.get("activeFlags", []) != []
+            ):
+                raise AppServerError("The conversation is not confirmed unloaded.")
         if paginated:
             current = await self._paginated_turn(thread_id, turn)
             if require_inactive_writer and (
@@ -839,7 +844,7 @@ class CodexAppServer:
                 or current.get("status") not in {"completed", "failed", "interrupted"}
                 or not await asyncio.to_thread(thread_writer_absent, home, thread_id)
             ):
-                raise AppServerError("The IDE conversation has no stable terminal turn.")
+                raise AppServerError("The conversation has no stable terminal turn.")
             return current
         if not turn:
             raise AppServerError("Empty legacy history could not be verified.")

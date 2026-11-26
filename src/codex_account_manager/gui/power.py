@@ -144,7 +144,7 @@ class PowerControls(QFrame):
                 minutes=BLOCKED_SHUTDOWN_MINUTES,
             )
         )
-        self.shutdown_if_blocked.toggled.connect(self._update_summary)
+        self.shutdown_if_blocked.toggled.connect(self._blocked_option_changed)
         work_layout.addWidget(self.shutdown_if_blocked)
         self.limit_runtime = QCheckBox(tr("Set a maximum runtime"))
         work_layout.addWidget(self.limit_runtime)
@@ -283,7 +283,11 @@ class PowerControls(QFrame):
         self.work_fields.setVisible(mode == "work")
         self.time_fields.setVisible(mode == "timer")
         explanations = {
-            "work": "Select a running conversation. Once it completes and no other Codex work is active, a 2-minute countdown starts. Errors and requests for input do not count as completion.",
+            "work": (
+                "Select a running conversation or one with a blocked goal. The countdown requires all other Codex work to be idle."
+                if self.shutdown_if_blocked.isChecked()
+                else "Select a running conversation. Once it completes and no other Codex work is active, a 2-minute countdown starts. Errors and requests for input do not count as completion."
+            ),
             "limits": "Once every saved account is verified out of available usage and no Codex work is active, a 2-minute countdown starts.",
             "timer": "Time starts when you confirm. The last 2 minutes are included in your chosen duration. This mode does not wait for Codex work to finish.",
         }
@@ -298,6 +302,10 @@ class PowerControls(QFrame):
         if mode == "work" and not self.conversation.count():
             self.refresh_conversations()
         self._update_summary()
+
+    def _blocked_option_changed(self) -> None:
+        self._mode_changed()
+        self.refresh_conversations()
 
     def _update_summary(self) -> None:
         target = self.plan.target
@@ -374,6 +382,7 @@ class PowerControls(QFrame):
         if self._loading or self.plan.target is not None or self._preparing:
             return
         self._loading = True
+        include_blocked = self.shutdown_if_blocked.isChecked()
         selected = self.conversation.currentData()
         self.refresh_button.setEnabled(False)
         self.status.setText(tr("Loading conversations…"))
@@ -382,6 +391,9 @@ class PowerControls(QFrame):
             self._loading = False
             self.refresh_button.setEnabled(self.plan.target is None)
             if self.plan.target is not None or self._preparing:
+                return
+            if include_blocked != self.shutdown_if_blocked.isChecked():
+                self.refresh_conversations()
                 return
             self.conversation.clear()
             for thread_id, title in items:
@@ -393,19 +405,35 @@ class PowerControls(QFrame):
                 self.status.setText(
                     tr("Shutdown is off.")
                     if items
-                    else tr("No running conversations found. Open your conversation and refresh.")
+                    else tr(
+                        "No running conversations or blocked goals found."
+                        if include_blocked
+                        else "No running conversations found. Open your conversation and refresh."
+                    )
                 )
 
         def failed(_error):
+            option_changed = include_blocked != self.shutdown_if_blocked.isChecked()
             done([])
-            if self.plan.target is None and self.mode.currentData() == "work":
+            if (
+                not option_changed
+                and self.plan.target is None
+                and self.mode.currentData() == "work"
+            ):
                 self.status.setText(
                     tr(
                         "Conversations could not be loaded. Keep Codex or your IDE open and refresh."
                     )
                 )
 
-        self.runner.submit(self.checks.conversations(), done, failed)
+        self.runner.submit(self.checks.conversations(include_blocked=include_blocked), done, failed)
+
+    def _choose_work_message(self) -> str:
+        return tr(
+            "Select a verified running conversation or blocked goal first."
+            if self.shutdown_if_blocked.isChecked()
+            else "Select a verified running conversation first."
+        )
 
     def _schedule(self) -> None:
         if self._preparing or self.plan.target is not None:
@@ -414,7 +442,7 @@ class PowerControls(QFrame):
         if mode == "work":
             thread_id = self.conversation.currentData()
             if not thread_id:
-                self.status.setText(tr("Select a verified running conversation first."))
+                self.status.setText(self._choose_work_message())
                 return
             self.arm_work(thread_id)
         else:
@@ -452,9 +480,15 @@ class PowerControls(QFrame):
             if generation == self.plan.generation:
                 self._preparing = False
                 self._set_editable(True)
-                self.status.setText(tr("Select a verified running conversation first."))
+                self.status.setText(self._choose_work_message())
 
-        self.runner.submit(self.checks.work_target(thread_id), ready, failed)
+        self.runner.submit(
+            self.checks.work_target(
+                thread_id, shutdown_if_blocked=self.shutdown_if_blocked.isChecked()
+            ),
+            ready,
+            failed,
+        )
 
     def arm(self, target: PowerTarget) -> None:
         if sys.platform != "win32" or self.plan.target is not None:

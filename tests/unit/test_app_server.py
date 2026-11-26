@@ -46,10 +46,11 @@ async def test_paginated_history_observation_does_not_require_rollout_file(tmp_p
         ("paginated", "notLoaded", "completed", "new-turn", None, False),
         ("paginated", "notLoaded", None, None, None, False),
         ("paginated", "active", "completed", "completed", None, False),
+        ("paginated", "pendingApproval", "completed", "completed", None, False),
         ("legacy", "notLoaded", "completed", "completed", None, False),
     ],
 )
-async def test_unavailable_ide_requires_stable_terminal_history_without_a_writer(
+async def test_unloaded_conversation_requires_stable_terminal_history_without_a_writer(
     tmp_paths, history, activity, first, latest, writer, verified
 ):
     thread_id = "019a8057-b9fc-71b2-b102-b7a821e08924"
@@ -67,11 +68,14 @@ async def test_unavailable_ide_requires_stable_terminal_history_without_a_writer
         assert method == "thread/read" and params == {"threadId": thread_id, "includeTurns": False}
         if writer == "during":
             lock.touch()
+        status = {"type": activity}
+        if activity == "pendingApproval":
+            status = {"type": "notLoaded", "activeFlags": ["waitingOnApproval"]}
         return {
             "thread": {
                 "id": thread_id,
                 "historyMode": history,
-                "status": {"type": activity},
+                "status": status,
             }
         }
 
