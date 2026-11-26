@@ -30,6 +30,7 @@ from codex_account_manager.core.child_process import (
 )
 from codex_account_manager.core.errors import (
     AppServerError,
+    AppServerRequestTimeoutError,
     DesktopContinuationRequired,
     SignedOutError,
     SignInRequiredError,
@@ -314,6 +315,8 @@ class CodexAppServer:
             async with asyncio.timeout(self.timeout):
                 await self._proc.stdin.drain()
         except TimeoutError as exc:
+            if "id" in message:
+                raise AppServerRequestTimeoutError(message["method"]) from exc
             raise AppServerError("App Server write timed out.") from exc
 
     async def _request(self, method: str, params: dict | None = None) -> dict:
@@ -329,8 +332,7 @@ class CodexAppServer:
                 await self._send(message)
                 return await fut
         except TimeoutError as exc:
-            self._pending.pop(req_id, None)
-            raise AppServerError(f"App Server request timed out: {method}") from exc
+            raise AppServerRequestTimeoutError(method) from exc
         finally:
             self._pending.pop(req_id, None)
             if not fut.done():

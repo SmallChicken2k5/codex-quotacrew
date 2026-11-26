@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from codex_account_manager.adapters.app_server import CodexAppServer
-from codex_account_manager.core.errors import AppServerError
+from codex_account_manager.core.errors import AppServerError, AppServerRequestTimeoutError
 
 
 @pytest.mark.parametrize("status", ["completed", "failed", "interrupted", "inProgress"])
@@ -170,8 +170,9 @@ async def test_failed_send_cleans_pending_request(monkeypatch):
 async def test_timeout_cleans_pending_request(monkeypatch):
     server = CodexAppServer("test", timeout=0.01)
     monkeypatch.setattr(server, "_send", AsyncMock())
-    with pytest.raises(AppServerError, match="timed out"):
-        await server._request("account/read")
+    with pytest.raises(AppServerRequestTimeoutError, match="timed out") as error:
+        await server._request("account/rateLimits/read")
+    assert error.value.method == "account/rateLimits/read"
     assert server._pending == {}
 
 

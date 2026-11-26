@@ -28,7 +28,9 @@ from codex_account_manager.codex.status import normalize_turn_status
 from codex_account_manager.continuity.tracking import WorkTracker, goal_signature
 from codex_account_manager.core.child_process import finish_cleanup
 from codex_account_manager.core.errors import (
+    AccountVerificationNotReadyError,
     AppServerError,
+    AppServerRequestTimeoutError,
     ConnectionNotReadyError,
     ConversationHistoryTooLargeError,
     DesktopContinuationRequired,
@@ -348,12 +350,15 @@ class ContinuationSupervisor:
                                 await self.run(ticket)
                         else:
                             await self.run(ticket)
-                    except ConnectionNotReadyError:
+                    except ConnectionNotReadyError as exc:
                         waiting.add((ticket.thread_id, ticket.turn_id))
+                        stage = "ide" if ticket.owner_id else "desktop"
+                        if isinstance(exc, AccountVerificationNotReadyError):
+                            stage = "account"
                         await self.report(
                             ticket.thread_id,
                             "waiting_connection",
-                            "ide" if ticket.owner_id else "desktop",
+                            stage,
                         )
                     except Exception as exc:
                         if (
@@ -868,8 +873,10 @@ class ContinuationSupervisor:
                 raise AppServerError("The Desktop conversation is no longer idle.")
             if not await self.enabled() or not await self._local_allows(ticket.thread_id):
                 return
+            stage = "account"
             if not await self._account_matches(adapter, ticket):
                 raise AppServerError("The account changed during Desktop verification.")
+            stage = "verification"
             final_goal = await adapter.get_goal(ticket.thread_id)
             if final_goal is None or not matches_desktop_interruption(ticket, current, final_goal):
                 raise AppServerError("The goal changed during Desktop verification.")
@@ -1021,6 +1028,11 @@ class ContinuationSupervisor:
         except Exception as exc:
             if claimed:
                 await self._record(ticket, "uncertain")
+            if not claimed and stage == "account" and isinstance(exc, AppServerRequestTimeoutError):
+                log.info("Native continuation deferred before delivery: %s", exc)
+                raise AccountVerificationNotReadyError(
+                    "Codex did not respond to the active account check."
+                ) from exc
             if (
                 not claimed
                 and not ticket.owner_id

@@ -25,6 +25,14 @@ class AppServerError(AccountManagerError):
     """The Codex App Server failed to start, respond, or shut down cleanly."""
 
 
+class AppServerRequestTimeoutError(AppServerError):
+    """An App Server request exceeded its deadline."""
+
+    def __init__(self, method: str):
+        self.method = method
+        super().__init__(f"App Server request timed out: {method}")
+
+
 class UnsupportedMethodError(AppServerError):
     """The server explicitly returned JSON-RPC method-not-found (-32601)."""
 
@@ -51,6 +59,10 @@ class NativeOperationRejectedError(AppServerError):
 
 class ConnectionNotReadyError(AppServerError):
     """A read-only owner check could not connect before any continuation was sent."""
+
+
+class AccountVerificationNotReadyError(ConnectionNotReadyError):
+    """A read-only account check timed out before any continuation was sent."""
 
 
 class IDEPipeNotFoundError(ConnectionNotReadyError):

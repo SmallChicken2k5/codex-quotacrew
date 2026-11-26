@@ -11,6 +11,7 @@ from codex_account_manager.continuity.automation import ContinuationSupervisor, 
 from codex_account_manager.continuity.tracking import goal_signature
 from codex_account_manager.core.errors import (
     AppServerError,
+    AppServerRequestTimeoutError,
     ConnectionNotReadyError,
     NativeOperationRejectedError,
 )
@@ -722,6 +723,73 @@ async def test_routing_401_is_reported_as_authentication_not_quota(migrated_db):
     supervisor.report.assert_any_await("thread", "needs_user", "authentication")
     supervisor.native.send.assert_awaited_once()
     assert not await supervisor.tracker.limited(account_identity("acc-1").fingerprint)
+
+
+@pytest.mark.parametrize("failed_read", [1, 2])
+async def test_account_check_timeout_keeps_native_ticket_and_recovers_once(
+    migrated_db, failed_read
+):
+    supervisor, server, source, ticket = setup_native()
+    snapshot = await server.read_account(include_identity=True)
+    timeout = AppServerRequestTimeoutError("account/rateLimits/read")
+    server.read_account = AsyncMock(side_effect=[snapshot] * (failed_read - 1) + [timeout])
+    supervisor.report = AsyncMock()
+
+    await supervisor.save_pending([ticket])
+    supervisor.launch_batch([ticket])
+    await asyncio.gather(*tuple(supervisor.tasks))
+    supervisor.report.assert_awaited_once_with("thread", "waiting_connection", "account")
+    supervisor.native.send.assert_not_awaited()
+    async with connect() as db:
+        assert await (
+            await db.execute("SELECT thread_id FROM pending_continuations")
+        ).fetchall() == [(ticket.thread_id,)]
+        assert not await (await db.execute("SELECT * FROM continuation_attempts")).fetchall()
+
+    server.read_account.side_effect = None
+    server.read_account.return_value = snapshot
+    running = {"id": "native-next", "status": "inProgress"}
+    server.latest_turn = AsyncMock(side_effect=[source, source, running])
+    supervisor.native.latest_turn.return_value = running
+    await supervisor.recover_pending(ticket.owner_key)
+    await asyncio.gather(*tuple(supervisor.tasks))
+    await supervisor.recover_pending(ticket.owner_key)
+    supervisor.native.send.assert_awaited_once_with("thread", "last")
+    assert not supervisor.tasks
+    async with connect() as db:
+        assert not await (await db.execute("SELECT * FROM pending_continuations")).fetchall()
+
+
+@pytest.mark.parametrize("fault", ["account_changed", "expired", "delivery_timeout"])
+async def test_native_timeout_does_not_replay_unsafe_work(migrated_db, fault):
+    supervisor, server, _source, ticket = setup_native()
+    timeout = AppServerRequestTimeoutError("account/rateLimits/read")
+    supervisor.report = AsyncMock()
+    if fault == "delivery_timeout":
+        supervisor.native.send.side_effect = timeout
+    else:
+        server.read_account = AsyncMock(side_effect=timeout)
+
+    await supervisor.save_pending([ticket])
+    supervisor.launch_batch([ticket])
+    await asyncio.gather(*tuple(supervisor.tasks))
+    if fault == "expired":
+        async with connect() as db:
+            await db.execute("UPDATE pending_continuations SET created_at=0")
+            await db.commit()
+    key = account_identity("other").fingerprint if fault == "account_changed" else ticket.owner_key
+    await supervisor.recover_pending(key)
+    assert not supervisor.tasks
+    async with connect() as db:
+        assert not await (await db.execute("SELECT * FROM pending_continuations")).fetchall()
+        attempts = await (await db.execute("SELECT status FROM continuation_attempts")).fetchall()
+    if fault == "delivery_timeout":
+        supervisor.native.send.assert_awaited_once()
+        assert attempts == [("uncertain",)]
+    else:
+        supervisor.native.send.assert_not_awaited()
+        supervisor.report.assert_awaited_with("thread", "needs_user", "recovery")
+        assert attempts == []
 
 
 async def test_routing_401_during_delivery_is_not_replayed(migrated_db):
