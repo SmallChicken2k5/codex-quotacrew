@@ -30,31 +30,37 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: personal
+          ref: ${{ github.event_name == 'push' && github.sha || 'personal' }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Integrate the latest stable upstream release
+      - name: Select the fork release source
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $upstreamTag = gh api "repos/$env:UPSTREAM_REPO/releases/latest" --jq '.tag_name'
-          if ($LASTEXITCODE -ne 0 -or $upstreamTag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
-            throw 'Could not verify the upstream release tag.'
-          }
-          git fetch --no-tags "https://github.com/$env:UPSTREAM_REPO.git" "refs/tags/$upstreamTag"
-          if ($LASTEXITCODE -ne 0) { throw 'Upstream fetch failed.' }
-          $upstreamCommit = git rev-parse 'FETCH_HEAD^{commit}'
-          if ($LASTEXITCODE -ne 0) { throw 'Upstream release commit is invalid.' }
-          git merge-base --is-ancestor $upstreamCommit HEAD
-          if ($LASTEXITCODE -eq 1) {
-            git config user.name 'github-actions[bot]'
-            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git merge --no-edit --no-ff $upstreamCommit
-            if ($LASTEXITCODE -ne 0) { throw 'Upstream needs a merge review. The published build is unchanged.' }
-          } elseif ($LASTEXITCODE -ne 0) {
-            throw 'Could not compare upstream history.'
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $versionLine = Select-String -LiteralPath pyproject.toml -Pattern '^version = "([0-9]+\.[0-9]+\.[0-9]+)"$'
+            if (@($versionLine).Count -ne 1) { throw 'Could not read the fork base version.' }
+            $upstreamTag = "v$($versionLine.Matches[0].Groups[1].Value)"
+          } else {
+            $upstreamTag = gh api "repos/$env:UPSTREAM_REPO/releases/latest" --jq '.tag_name'
+            if ($LASTEXITCODE -ne 0 -or $upstreamTag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+              throw 'Could not verify the upstream release tag.'
+            }
+            git fetch --no-tags "https://github.com/$env:UPSTREAM_REPO.git" "refs/tags/$upstreamTag"
+            if ($LASTEXITCODE -ne 0) { throw 'Upstream fetch failed.' }
+            $upstreamCommit = git rev-parse 'FETCH_HEAD^{commit}'
+            if ($LASTEXITCODE -ne 0) { throw 'Upstream release commit is invalid.' }
+            git merge-base --is-ancestor $upstreamCommit HEAD
+            if ($LASTEXITCODE -eq 1) {
+              git config user.name 'github-actions[bot]'
+              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+              git merge --no-edit --no-ff $upstreamCommit
+              if ($LASTEXITCODE -ne 0) { throw 'Upstream needs a merge review. The published build is unchanged.' }
+            } elseif ($LASTEXITCODE -ne 0) {
+              throw 'Could not compare upstream history.'
+            }
           }
           $candidate = git rev-parse HEAD
           $previous = gh release list --repo $env:GITHUB_REPOSITORY --limit 1 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[0].tagName // empty'
