@@ -17,6 +17,7 @@ from codex_account_manager.antigravity import (
     record_statusline,
     statusline_command,
 )
+from codex_account_manager.storage.database import connect
 
 
 def status(email, remaining=0.43):
@@ -234,6 +235,7 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
     opened = []
     switched = []
     refreshed = []
+    refreshed_backups = []
     executable = Path("agy.exe")
 
     async def capture():
@@ -253,11 +255,16 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
         refreshed.append((path, group))
         return QuotaRefresh("a@example.test", False)
 
+    async def refresh_saved_quota(path, email):
+        refreshed_backups.append((path, email))
+        assert record_statusline(status(email, 0.37))
+
     monkeypatch.setattr(ui, "capture_signin", capture)
     monkeypatch.setattr(ui, "find_cli", lambda: executable)
     monkeypatch.setattr(ui, "rotate", rotate)
     monkeypatch.setattr(ui, "switch_saved", switch_saved)
     monkeypatch.setattr(ui, "refresh_quota", refresh_quota)
+    monkeypatch.setattr(ui, "refresh_saved_quota", refresh_saved_quota)
     monkeypatch.setattr(
         ui, "antigravity_executable", lambda: Path("C:/Antigravity/Antigravity.exe")
     )
@@ -283,6 +290,9 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
         assert not view.auto_switch.isEnabled()
 
         await view.store.save("b@example.test", "Backup")
+        async with connect() as db:
+            await db.execute("UPDATE antigravity_profiles SET saved_signin = ?", (b"fixture",))
+            await db.commit()
         view._loaded([replace(profile, has_signin=True) for profile in await view.store.list()])
         assert view.accounts.item(0, 2).text() == "Saved"
         assert view.auto_switch.isEnabled()
@@ -315,10 +325,33 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
         assert view.quotas.item(0, 1).text() == "7 days"
         assert view.quotas.item(0, 3).text() == "—"
         view._loaded([replace(profile, has_signin=True) for profile in await view.store.list()])
+        backup_row = next(
+            row
+            for row in range(view.accounts.rowCount())
+            if view.accounts.item(row, 1).text() == "b@example.test"
+        )
+        view.accounts.selectRow(backup_row)
+        assert view.quota_status.text() == "Auto-refresh every 5 min"
+        view.reload_quota.click()
+        await runner.finish()
+        await runner.finish()
+        assert refreshed_backups == [(executable, "b@example.test")]
+        assert view._active_email == "a@example.test"
+        view._loaded([replace(profile, has_signin=True) for profile in await view.store.list()])
+        assert view.backup_quota_timer.isActive()
+        view.backup_quota_timer.timeout.emit()
+        assert runner.pending is None  # The manual check reset the per-account cadence.
+        view._backup_due.clear()
+        view.backup_quota_timer.timeout.emit()
+        await runner.finish()
+        await runner.finish()
+        assert refreshed_backups == [(executable, "b@example.test")] * 2
+        view._loaded([replace(profile, has_signin=True) for profile in await view.store.list()])
         view.auto_switch.click()
         assert view.quota_timer.isActive()
         view.set_monitoring_enabled(False)
         assert not view.quota_timer.isActive()
+        assert not view.backup_quota_timer.isActive()
         view.auto_switch.setChecked(False)
 
         view.model_group.setCurrentIndex(1)

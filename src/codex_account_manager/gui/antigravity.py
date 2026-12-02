@@ -9,6 +9,7 @@ import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
 
 from PySide6.QtCore import QProcess, QSignalBlocker, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -41,6 +42,7 @@ from codex_account_manager.antigravity_interruption import (
     hook_enabled,
     pending_turn,
 )
+from codex_account_manager.antigravity_monitor import BACKUP_REFRESH_SECONDS, refresh_saved_quota
 from codex_account_manager.antigravity_rotation import (
     QuotaRefresh,
     Rotation,
@@ -161,6 +163,8 @@ class AntigravityView(BaseView):
         self._checking_interruption = False
         self._monitoring_enabled = False
         self._active_email: str | None = None
+        self._backup_due: dict[str, float] = {}
+        self._backup_errors: dict[str, str] = {}
         self._hook_executable = _cx_executable() if sys.platform == "win32" else None
         self._shown_quotas: tuple[tuple[QuotaBucket, str], ...] = ()
         self._dialogs: set[QDialog] = set()
@@ -171,7 +175,7 @@ class AntigravityView(BaseView):
         self._root.addWidget(
             view_header(
                 "Antigravity",
-                tr("Manage saved Google accounts and their last reported quotas."),
+                tr("View and refresh quota for your Antigravity accounts."),
                 self.add,
             )
         )
@@ -234,11 +238,9 @@ class AntigravityView(BaseView):
         headings.addWidget(self.quota_status)
         quota_header.addLayout(headings, 1)
         self.reload_quota = QPushButton(tr("Refresh quota"))
-        self.reload_quota.setToolTip(
-            tr("Read fresh quota for the account signed in to Antigravity.")
-        )
+        self.reload_quota.setToolTip(tr("Read fresh quota for the selected account."))
         if sys.platform == "win32":
-            self.reload_quota.clicked.connect(self._refresh_live_quota)
+            self.reload_quota.clicked.connect(self._refresh_selected_quota)
         else:
             self.reload_quota.setText(tr("Refresh"))
             self.reload_quota.clicked.connect(self.refresh)
@@ -304,6 +306,9 @@ class AntigravityView(BaseView):
         self.quota_timer = QTimer(self)
         self.quota_timer.setInterval(60_000)
         self.quota_timer.timeout.connect(self._poll_quota)
+        self.backup_quota_timer = QTimer(self)
+        self.backup_quota_timer.setInterval(5000)
+        self.backup_quota_timer.timeout.connect(self._poll_backup_quota)
         self.interruption_timer = QTimer(self)
         self.interruption_timer.setInterval(5000)
         self.interruption_timer.timeout.connect(self._poll_interrupted_turn)
@@ -355,12 +360,65 @@ class AntigravityView(BaseView):
                 QTimer.singleShot(0, self, self._poll_quota)
         else:
             self.quota_timer.stop()
+        if (
+            sys.platform == "win32"
+            and self._monitoring_enabled
+            and any(profile.has_signin for profile in self._profiles)
+        ):
+            if not self.backup_quota_timer.isActive():
+                self.backup_quota_timer.start()
+        else:
+            self.backup_quota_timer.stop()
         self._sync_interruption_timer()
         self._update_quota_status(self._select_profile())
 
     def _poll_quota(self) -> None:
         if self._monitoring_enabled and self._profiles:
             self._refresh_live_quota(automatic=True)
+
+    def _poll_backup_quota(self) -> None:
+        if self._rotation_busy or not self._monitoring_enabled:
+            return
+        now = monotonic()
+        for profile in self._profiles:
+            if (
+                profile.has_signin
+                and profile.email != self._active_email
+                and self._backup_due.get(profile.email, 0) <= now
+            ):
+                self._refresh_backup_quota(profile.email, automatic=True)
+                return
+
+    def _refresh_selected_quota(self) -> None:
+        profile = self._select_profile()
+        if profile is None or self._rotation_busy:
+            return
+        if profile.email == self._active_email:
+            self._refresh_live_quota()
+        elif profile.has_signin:
+            self._refresh_backup_quota(profile.email)
+
+    def _refresh_backup_quota(self, email: str, *, automatic: bool = False) -> None:
+        self._backup_due[email] = monotonic() + BACKUP_REFRESH_SECONDS
+
+        async def read() -> None:
+            await refresh_saved_quota(find_cli(), email)
+
+        def finished(success: bool, message: str) -> None:
+            if success:
+                self._backup_errors.pop(email, None)
+            else:
+                self._backup_errors[email] = message
+            self._update_quota_status(self._select_profile())
+
+        if not automatic:
+            self._rotation_message(tr("Refreshing Antigravity quota…"))
+        self._run_rotation_action(
+            read(),
+            lambda _: tr("Quota refreshed for {account}.", account=email),
+            finished,
+            quiet=automatic,
+        )
 
     def _refresh_live_quota(self, *, automatic: bool = False) -> None:
         if self._rotation_busy or sys.platform != "win32":
@@ -444,7 +502,12 @@ class AntigravityView(BaseView):
         return tr(message, account=email)
 
     def _run_rotation_action(
-        self, coroutine, on_result, on_finished: Callable[[bool, str], None] | None = None
+        self,
+        coroutine,
+        on_result,
+        on_finished: Callable[[bool, str], None] | None = None,
+        *,
+        quiet: bool = False,
     ) -> None:
         if self._rotation_busy:
             coroutine.close()
@@ -458,8 +521,9 @@ class AntigravityView(BaseView):
             self._rotation_busy = False
             self.capture.setEnabled(True)
             self.check_switch.setEnabled(True)
-            self.reload_quota.setEnabled(True)
-            self._rotation_message(message)
+            self._enable_quota_refresh(self._select_profile())
+            if not quiet:
+                self._rotation_message(message)
             self._changed(None)
             if on_finished is not None:
                 on_finished(success, message)
@@ -581,6 +645,11 @@ class AntigravityView(BaseView):
             return
         self.feedback.hide()
         self._profiles = profiles
+        for email in self._backup_due.keys() - {
+            profile.email for profile in profiles if profile.has_signin
+        }:
+            self._backup_due.pop(email, None)
+            self._backup_errors.pop(email, None)
         self._sync_quota_timer()
         can_rotate = sys.platform == "win32" and sum(p.has_signin for p in profiles) >= 2
         self.auto_switch.setEnabled(can_rotate)
@@ -698,17 +767,35 @@ class AntigravityView(BaseView):
             else tr("Model quotas")
         )
         self._update_quota_status(profile)
+        self._enable_quota_refresh(profile)
         self._show_quota_rows(buckets)
+
+    def _enable_quota_refresh(self, profile: AntigravityProfile | None) -> None:
+        self.reload_quota.setEnabled(
+            sys.platform != "win32"
+            or (
+                not self._rotation_busy
+                and profile is not None
+                and (profile.has_signin or profile.email == self._active_email)
+            )
+        )
 
     def _update_quota_status(self, profile: AntigravityProfile | None) -> None:
         if profile is None:
             self.quota_status.hide()
             return
-        if profile.email == self._active_email and self._monitoring_enabled:
+        active = profile.email == self._active_email
+        backup = sys.platform == "win32" and profile.has_signin and not active
+        error = self._backup_errors.get(profile.email) if backup else None
+        if error:
+            cadence = tr("Last refresh failed")
+        elif active and self._monitoring_enabled:
             cadence = tr(
                 "Auto-refresh every {seconds}s", seconds=self.quota_timer.interval() // 1000
             )
-        elif profile.email == self._active_email:
+        elif backup and self._monitoring_enabled:
+            cadence = tr("Auto-refresh every {minutes} min", minutes=BACKUP_REFRESH_SECONDS // 60)
+        elif active or backup:
             cadence = tr("Auto-refresh paused")
         else:
             cadence = tr("Last recorded quota")
@@ -717,6 +804,7 @@ class AntigravityView(BaseView):
             if profile.observed_at is not None
             else cadence
         )
+        self.quota_status.setToolTip(error or "")
         self.quota_status.show()
 
     def _show_quota_rows(self, buckets: tuple[QuotaBucket, ...]) -> None:

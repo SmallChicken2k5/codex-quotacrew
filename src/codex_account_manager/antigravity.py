@@ -156,7 +156,9 @@ class AntigravityProfiles:
             await db.commit()
 
 
-def record_statusline(payload: object) -> bool:
+def record_statusline(
+    payload: object, *, expected_signin: bytes | None = None, refreshed_signin: bytes | None = None
+) -> bool:
     """Accept quota from a known email, retaining only the documented quota fields."""
     if not isinstance(payload, dict) or payload.get("product") != "antigravity":
         return False
@@ -179,20 +181,27 @@ def record_statusline(payload: object) -> bool:
     )
     with closing(sqlite3.connect(paths.db_path.as_uri() + "?mode=rw", uri=True, timeout=0.5)) as db:
         row = db.execute(
-            "SELECT observed_at, quota FROM antigravity_profiles WHERE email = ?", (email,)
+            "SELECT observed_at, quota, saved_signin FROM antigravity_profiles WHERE email = ?",
+            (email,),
         ).fetchone()
-        if row is None:
+        if row is None or (expected_signin is not None and row[2] != expected_signin):
             return False
         # Status-line events can arrive many times per second. Keep a short heartbeat.
-        if row[1] == data and row[0] is not None and row[0] > observed - 15:
+        if (
+            expected_signin is None
+            and row[1] == data
+            and row[0] is not None
+            and row[0] > observed - 15
+        ):
             return True
-        db.execute(
-            "UPDATE antigravity_profiles SET observed_at = ?, quota = ? WHERE email = ? "
-            "AND (observed_at IS NULL OR observed_at <= ?)",
-            (observed, data, email, observed),
+        updated = db.execute(
+            "UPDATE antigravity_profiles SET observed_at = ?, quota = ?, "
+            "saved_signin = COALESCE(?, saved_signin) WHERE email = ? "
+            "AND (observed_at IS NULL OR observed_at <= ?) AND (? IS NULL OR saved_signin = ?)",
+            (observed, data, refreshed_signin, email, observed, expected_signin, expected_signin),
         )
         db.commit()
-    return True
+    return updated.rowcount == 1
 
 
 def statusline_command(stdin: BinaryIO, stdout: TextIO) -> None:
