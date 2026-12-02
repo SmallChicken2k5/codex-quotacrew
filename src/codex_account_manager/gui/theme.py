@@ -178,6 +178,8 @@ QProgressBar {{
     text-align: center; color: transparent;
 }}
 QProgressBar::chunk {{ border-radius: 5px; }}
+QProgressBar#AntigravityQuotaMeter::chunk {{ background: {p.primary}; }}
+QProgressBar#AntigravityQuotaMeter[low="true"]::chunk {{ background: {p.warning}; }}
 QProgressBar#LoadingProgress {{ border-radius: 2px; }}
 QProgressBar#LoadingProgress::chunk {{ background: {p.primary}; border-radius: 2px; }}
 

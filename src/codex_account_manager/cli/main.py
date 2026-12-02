@@ -22,6 +22,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from codex_account_manager.accounts.service import AccountService
+from codex_account_manager.cli import antigravity
 from codex_account_manager.codex.quota import evaluate_quota
 from codex_account_manager.codex.runtime import (
     run_sandbox_setup_elevated,
@@ -39,6 +40,7 @@ goal_app = typer.Typer(no_args_is_help=True, help="Local goal notes and native C
 app.add_typer(profile_app, name="profile")
 app.add_typer(continuity_app, name="continuity")
 app.add_typer(goal_app, name="goal")
+app.add_typer(antigravity.app, name="antigravity")
 
 console = Console()
 _accounts = AccountService()

@@ -311,6 +311,31 @@ async def _antigravity_profiles(db: aiosqlite.Connection) -> None:
         ON antigravity_profiles (preferred) WHERE preferred = 1""")
 
 
+async def _antigravity_signins(db: aiosqlite.Connection) -> None:
+    columns = await (await db.execute("PRAGMA table_info(antigravity_profiles)")).fetchall()
+    if any(column[1] == "saved_signin" for column in columns):
+        return
+    await db.execute("ALTER TABLE antigravity_profiles ADD COLUMN saved_signin BLOB")
+
+
+async def _antigravity_continuations(db: aiosqlite.Connection) -> None:
+    await db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS antigravity_continuations (
+            surface TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            step_index INTEGER NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('pending', 'sending', 'finished', 'needs_review')),
+            updated_at INTEGER NOT NULL,
+            email TEXT NOT NULL,
+            model TEXT NOT NULL,
+            workspace TEXT NOT NULL,
+            PRIMARY KEY (surface, session_id, step_index)
+        )
+        """
+    )
+
+
 MIGRATIONS: list[Migration] = [
     Migration(1, "initial application schema", _initial_schema),
     Migration(2, "durable automatic continuation attempts", _create_continuation_attempts),
@@ -325,6 +350,10 @@ MIGRATIONS: list[Migration] = [
     Migration(11, "configure automatic switching per profile", _profile_auto_switch),
     Migration(
         12, "save local Antigravity account profiles and observed quotas", _antigravity_profiles
+    ),
+    Migration(13, "store Windows-protected Antigravity sign-ins", _antigravity_signins),
+    Migration(
+        14, "record Antigravity same-thread continuation attempts", _antigravity_continuations
     ),
 ]
 

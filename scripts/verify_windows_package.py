@@ -20,6 +20,7 @@ def main() -> None:
     import win32con
     import win32gui
     import win32process
+    from PyInstaller.archive.readers import CArchiveReader
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", nargs="?", default="dist/QuotaCrew/QuotaCrew.exe")
@@ -37,6 +38,12 @@ def main() -> None:
     args = parser.parse_args()
     executable = Path(args.executable).resolve(strict=True)
     from codex_account_manager import __version__
+
+    archive = CArchiveReader(str(executable))
+    if "win32timezone" not in archive.open_embedded_archive("PYZ.pyz").toc:
+        raise RuntimeError(
+            "The packaged app cannot read Windows credentials without win32timezone."
+        )
 
     module = win32api.LoadLibraryEx(str(executable), 0, win32con.LOAD_LIBRARY_AS_DATAFILE)
     try:

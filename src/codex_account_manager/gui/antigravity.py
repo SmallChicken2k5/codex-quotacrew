@@ -1,4 +1,4 @@
-"""Account catalog and manual sign-in handoff for Antigravity."""
+"""Antigravity account catalog, quota checks and Windows sign-in rotation."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import os
 import shlex
 import shutil
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -20,26 +21,50 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QTableWidgetItem,
     QVBoxLayout,
+    QWidget,
 )
 
 from codex_account_manager.antigravity import (
     STATUS_COMMAND,
     AntigravityProfile,
     AntigravityProfiles,
+    QuotaBucket,
     normalize_email,
+)
+from codex_account_manager.antigravity_interruption import (
+    InterruptionError,
+    configure_hook,
+    hook_enabled,
+    pending_turn,
+)
+from codex_account_manager.antigravity_rotation import (
+    QuotaRefresh,
+    Rotation,
+    capture_signin,
+    continue_desktop,
+    find_cli,
+    refresh_quota,
+    rotate,
+    switch_saved,
 )
 from codex_account_manager.core.windows_shell import launch_from_explorer
 from codex_account_manager.gui.async_runner import AsyncRunner
 from codex_account_manager.gui.i18n import format_timestamp, tr
 from codex_account_manager.gui.view_base import BaseView, page_panel, table_widget, view_header
+from codex_account_manager.gui.widgets import ComboBox, ToggleSwitch
+from codex_account_manager.platform import antigravity_app
 
 AUTH_GUIDE = "https://antigravity.google/docs/install/"
 DOWNLOADS = "https://antigravity.google/download"
 SETUP_GUIDE = "https://antigravity.google/docs/cli/commands/statusline/"
 FRESH_SECONDS = 15 * 60
+QUOTA_GROUPS = {"gemini": "Gemini", "3p": "Claude / GPT"}
+QUOTA_WINDOWS = {"5h": "5 hours", "weekly": "7 days"}
+QUOTA_ORDER = {name: index for index, name in enumerate(QUOTA_GROUPS)}
 
 
 def antigravity_executable() -> Path | None:
@@ -62,14 +87,18 @@ def antigravity_executable() -> Path | None:
     )
 
 
-def statusline_setup() -> str | None:
+def _cx_executable() -> Path | None:
     directory = Path(sys.executable).parent
     name = "cx.exe" if sys.platform == "win32" else "cx"
     located = shutil.which("cx")
     choices = [directory / "cli" / name, directory / name]
     if located:
         choices.append(Path(located))
-    executable = next((path for path in choices if path.is_file()), None)
+    return next((path for path in choices if path.is_file()), None)
+
+
+def statusline_setup() -> str | None:
+    executable = _cx_executable()
     if executable is None:
         return None
     if sys.platform == "win32":
@@ -128,11 +157,17 @@ class AntigravityView(BaseView):
         self._profiles: list[AntigravityProfile] = []
         self._busy = False
         self._reload_pending = False
+        self._rotation_busy = False
+        self._checking_interruption = False
+        self._monitoring_enabled = False
+        self._active_email: str | None = None
+        self._hook_executable = _cx_executable() if sys.platform == "win32" else None
+        self._shown_quotas: tuple[tuple[QuotaBucket, str], ...] = ()
         self._dialogs: set[QDialog] = set()
 
         self.add = QPushButton(tr("Add account"))
         self.add.setObjectName("Primary")
-        self.add.clicked.connect(lambda: self._edit())
+        self.add.clicked.connect(self._add_account)
         self._root.addWidget(
             view_header(
                 "Antigravity",
@@ -144,9 +179,11 @@ class AntigravityView(BaseView):
         panel, body = page_panel()
         self._root.addWidget(panel, 1)
         self.accounts = table_widget(
-            [tr("Account"), tr("Google account email"), tr("Last quota update")]
+            [tr("Account"), tr("Google account email"), tr("Sign-in"), tr("Last quota update")]
         )
-        self.accounts.fit_columns((136, 188, 155), (1, 2, 1))
+        self.accounts.fit_columns((110, 162, 94, 126), (1, 2, 1, 1))
+        self.accounts.setMinimumHeight(114)
+        self.accounts.verticalHeader().setDefaultSectionSize(36)
         self.accounts.empty.set_content(
             tr("No Antigravity accounts saved"), tr("Add a Google account to track its quota here.")
         )
@@ -157,14 +194,14 @@ class AntigravityView(BaseView):
         self.search.setAccessibleName(self.search.placeholderText())
         self.search.textChanged.connect(self._show_accounts)
         toolbar.addWidget(self.search, 1)
+        open_app = QPushButton(tr("Open Antigravity"))
+        open_app.clicked.connect(lambda: self._open_client(self))
+        toolbar.addWidget(open_app)
         setup = QPushButton(tr("Connect CLI"))
         setup.clicked.connect(self._show_setup)
         toolbar.addWidget(setup)
-        reload_button = QPushButton(tr("Refresh"))
-        reload_button.clicked.connect(self.refresh)
-        toolbar.addWidget(reload_button)
         body.addLayout(toolbar)
-        body.addWidget(self.accounts, 3)
+        body.addWidget(self.accounts, 2)
 
         actions = QHBoxLayout()
         self.switch = QPushButton(tr("Switch manually"))
@@ -183,18 +220,42 @@ class AntigravityView(BaseView):
         actions.addWidget(self.remove)
         body.addLayout(actions)
 
+        self.rotation_controls = self._build_rotation_controls()
+        self.rotation_controls.setVisible(sys.platform == "win32")
+        body.addWidget(self.rotation_controls)
+
         self.quota_title = _text(tr("Model quotas"), "FieldTitle")
-        body.addWidget(self.quota_title)
-        self.quotas = table_widget([tr("Quota group"), tr("Remaining"), tr("Resets at")])
+        quota_header = QHBoxLayout()
+        headings = QVBoxLayout()
+        headings.setSpacing(4)
+        headings.addWidget(self.quota_title)
+        self.quota_status = _text("")
+        self.quota_status.hide()
+        headings.addWidget(self.quota_status)
+        quota_header.addLayout(headings, 1)
+        self.reload_quota = QPushButton(tr("Refresh quota"))
+        self.reload_quota.setToolTip(
+            tr("Read fresh quota for the account signed in to Antigravity.")
+        )
+        if sys.platform == "win32":
+            self.reload_quota.clicked.connect(self._refresh_live_quota)
+        else:
+            self.reload_quota.setText(tr("Refresh"))
+            self.reload_quota.clicked.connect(self.refresh)
+        quota_header.addWidget(self.reload_quota)
+        body.addLayout(quota_header)
+        self.quotas = table_widget(
+            [tr("Model group"), tr("Window"), tr("Quota left"), tr("Next reset")]
+        )
         self.quota_title.setBuddy(self.quotas)
-        self.quotas.fit_columns((166, 118, 155), (2, 1, 1))
+        self.quotas.fit_columns((120, 66, 118, 125), (1, 1, 3, 2))
         self.quotas.empty.set_content(
             tr("No quota snapshot"),
-            tr("Connect the Antigravity CLI to receive quota from the signed-in account."),
+            tr("Save your sign-in and select Refresh quota to read your usage limits."),
         )
-        self.quotas.setMinimumHeight(124)
-        self.quotas.verticalHeader().setDefaultSectionSize(36)
-        body.addWidget(self.quotas, 2)
+        self.quotas.setMinimumHeight(182)
+        self.quotas.verticalHeader().setDefaultSectionSize(32)
+        body.addWidget(self.quotas, 3)
         self.feedback = _text("")
         self.feedback.hide()
         body.addWidget(self.feedback)
@@ -204,6 +265,294 @@ class AntigravityView(BaseView):
         self.timer.timeout.connect(self.refresh)
         self.accounts.itemSelectionChanged.connect(self._show_selected)
         self._show_selected()
+
+    def _build_rotation_controls(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        actions = QHBoxLayout()
+        self.capture = QPushButton(tr("Save current sign-in"))
+        self.capture.clicked.connect(self._capture_signin)
+        actions.addWidget(self.capture)
+        actions.addStretch()
+        self.model_group = ComboBox()
+        self.model_group.setAccessibleName(tr("Quota group"))
+        self.model_group.addItem(tr("Gemini"), "gemini")
+        self.model_group.addItem(tr("Claude / GPT"), "3p")
+        actions.addWidget(self.model_group)
+        self.check_switch = QPushButton(tr("Check quota and switch"))
+        self.check_switch.setObjectName("Primary")
+        self.check_switch.clicked.connect(self._check_rotation)
+        actions.addWidget(self.check_switch)
+        self.auto_switch = ToggleSwitch(tr("Auto-switch"))
+        self.auto_switch.setEnabled(False)
+        auto_label = _text(tr("Auto-switch"))
+        auto_label.setBuddy(self.auto_switch)
+        actions.addWidget(auto_label)
+        actions.addWidget(self.auto_switch)
+        layout.addLayout(actions)
+        layout.addWidget(
+            _text(
+                tr(
+                    "QuotaCrew restarts Antigravity App to switch. Close its IDE and any separate CLI sessions first."
+                )
+            )
+        )
+        self.rotation_feedback = _text("")
+        self.rotation_feedback.hide()
+        layout.addWidget(self.rotation_feedback)
+        self.quota_timer = QTimer(self)
+        self.quota_timer.setInterval(60_000)
+        self.quota_timer.timeout.connect(self._poll_quota)
+        self.interruption_timer = QTimer(self)
+        self.interruption_timer.setInterval(5000)
+        self.interruption_timer.timeout.connect(self._poll_interrupted_turn)
+        self.auto_switch.toggled.connect(self._toggle_auto_switch)
+        return panel
+
+    def set_monitoring_enabled(self, enabled: bool) -> None:
+        self._monitoring_enabled = enabled
+        self._sync_quota_timer()
+
+    def set_poll_interval(self, seconds: int) -> None:
+        milliseconds = seconds * 1000
+        if self.quota_timer.interval() != milliseconds:
+            self.quota_timer.setInterval(milliseconds)
+        self._sync_quota_timer()
+
+    def _toggle_auto_switch(self, enabled: bool) -> None:
+        if self._hook_executable is not None:
+            try:
+                configure_hook(self._hook_executable, enabled=enabled)
+            except InterruptionError as exc:
+                with QSignalBlocker(self.auto_switch):
+                    self.auto_switch.setChecked(not enabled)
+                self._rotation_message(tr(str(exc)))
+                return
+        if enabled and self._monitoring_enabled:
+            self._rotation_message(
+                tr(
+                    "Auto-switch is on. Antigravity can continue an interrupted conversation after switching accounts."
+                )
+            )
+        elif not enabled:
+            self._rotation_message(
+                tr("Auto-switch is off. Quota still refreshes while monitoring is active.")
+            )
+        self._sync_interruption_timer()
+
+    def _sync_interruption_timer(self) -> None:
+        if self._monitoring_enabled and self.auto_switch.isChecked():
+            if not self.interruption_timer.isActive():
+                self.interruption_timer.start()
+        else:
+            self.interruption_timer.stop()
+
+    def _sync_quota_timer(self) -> None:
+        if sys.platform == "win32" and self._monitoring_enabled and self._profiles:
+            if not self.quota_timer.isActive():
+                self.quota_timer.start()
+                QTimer.singleShot(0, self, self._poll_quota)
+        else:
+            self.quota_timer.stop()
+        self._sync_interruption_timer()
+        self._update_quota_status(self._select_profile())
+
+    def _poll_quota(self) -> None:
+        if self._monitoring_enabled and self._profiles:
+            self._refresh_live_quota(automatic=True)
+
+    def _refresh_live_quota(self, *, automatic: bool = False) -> None:
+        if self._rotation_busy or sys.platform != "win32":
+            return
+        group = self.model_group.currentData()
+
+        async def read() -> QuotaRefresh:
+            return await refresh_quota(find_cli(), group)
+
+        def observed(result: QuotaRefresh) -> str:
+            message = self._active_message(result.email, "Quota refreshed for {account}.")
+            if automatic and result.remaining is False and self.auto_switch.isChecked():
+                QTimer.singleShot(0, self, lambda: self._try_auto_switch(result.email, group))
+            return message
+
+        self._rotation_message(tr("Refreshing Antigravity quota…"))
+        self._run_rotation_action(read(), observed)
+
+    def _try_auto_switch(self, email: str, group: str) -> None:
+        if (
+            self._monitoring_enabled
+            and self.auto_switch.isChecked()
+            and group == self.model_group.currentData()
+            and email == self._active_email
+        ):
+            desktop = antigravity_executable()
+            if desktop is None or not antigravity_app.processes(desktop):
+                self._check_rotation()
+
+    def _poll_interrupted_turn(self) -> None:
+        email = self._active_email
+        if (
+            self._checking_interruption
+            or self._rotation_busy
+            or not email
+            or not self._monitoring_enabled
+            or not self.auto_switch.isChecked()
+        ):
+            return
+        self._checking_interruption = True
+
+        def observed(turn) -> None:
+            self._checking_interruption = False
+            if turn is not None and self._monitoring_enabled and self.auto_switch.isChecked():
+                self._resume_desktop(email)
+
+        def failed(exc: Exception) -> None:
+            self._checking_interruption = False
+            self._rotation_message(tr(str(exc)))
+
+        self.runner.submit(pending_turn("antigravity", email), observed, failed)
+
+    def _resume_desktop(self, email: str) -> None:
+        desktop = antigravity_executable()
+        if desktop is None or self._rotation_busy or email != self._active_email:
+            return
+
+        async def resume() -> Rotation:
+            return await continue_desktop(find_cli(), desktop, email)
+
+        def observed(result: Rotation) -> str:
+            if result.continued:
+                message = "Continued the same Antigravity conversation with {account}."
+            elif result.switched:
+                message = (
+                    "Switched to {account}. Check the Antigravity conversation before retrying."
+                )
+            else:
+                message = "Quota refreshed for {account}."
+            return self._active_message(result.email, message)
+
+        self._rotation_message(tr("Checking Antigravity quota…"))
+        self._run_rotation_action(resume(), observed)
+
+    def _rotation_message(self, message: str) -> None:
+        self.rotation_feedback.setText(message)
+        self.rotation_feedback.show()
+
+    def _active_message(self, email: str, message: str) -> str:
+        self._active_email = email
+        return tr(message, account=email)
+
+    def _run_rotation_action(
+        self, coroutine, on_result, on_finished: Callable[[bool, str], None] | None = None
+    ) -> None:
+        if self._rotation_busy:
+            coroutine.close()
+            return
+        self._rotation_busy = True
+        self.capture.setEnabled(False)
+        self.check_switch.setEnabled(False)
+        self.reload_quota.setEnabled(False)
+
+        def finish(success: bool, message: str) -> None:
+            self._rotation_busy = False
+            self.capture.setEnabled(True)
+            self.check_switch.setEnabled(True)
+            self.reload_quota.setEnabled(True)
+            self._rotation_message(message)
+            self._changed(None)
+            if on_finished is not None:
+                on_finished(success, message)
+
+        self.runner.submit(
+            coroutine,
+            lambda result: finish(True, on_result(result)),
+            lambda exc: finish(False, tr(str(exc))),
+        )
+
+    def _capture_signin(self) -> None:
+        self._run_rotation_action(
+            capture_signin(),
+            lambda email: self._active_message(email, "Sign-in saved for {account}."),
+        )
+
+    def _add_account(self) -> None:
+        if sys.platform != "win32":
+            self._edit()
+            return
+        dialog, root = self._dialog(
+            tr("Add Antigravity account"),
+            tr(
+                "Sign in with Google in Antigravity, then return here to save the account. "
+                "If Antigravity is already signed in to another account, use Settings → Account to sign out first."
+            ),
+        )
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        status = _text("")
+        status.hide()
+        root.addWidget(status)
+        actions = QHBoxLayout()
+        root.addLayout(actions)
+
+        manual = QPushButton(tr("Add email only"))
+        actions.addWidget(manual)
+        actions.addStretch()
+        reopen = QPushButton(tr("Open Antigravity"))
+        reopen.clicked.connect(lambda: self._open_client(dialog))
+        actions.addWidget(reopen)
+        save = QPushButton(tr("Save signed-in account"))
+        save.setObjectName("Primary")
+        actions.addWidget(save)
+
+        def add_email_only() -> None:
+            dialog.close()
+            self._edit()
+
+        def saved(success: bool, message: str) -> None:
+            if dialog not in self._dialogs:
+                return
+            if success:
+                dialog.accept()
+                return
+            save.setEnabled(True)
+            status.setText(message)
+            status.show()
+
+        def save_account() -> None:
+            if self._rotation_busy:
+                status.setText(tr("Antigravity is busy. Try again in a moment."))
+                status.show()
+                return
+            save.setEnabled(False)
+            status.setText(tr("Reading the current Antigravity sign-in…"))
+            status.show()
+            self._run_rotation_action(
+                capture_signin(),
+                lambda email: self._active_message(email, "Sign-in saved for {account}."),
+                saved,
+            )
+
+        manual.clicked.connect(add_email_only)
+        save.clicked.connect(save_account)
+        dialog.show()
+        self._open_client(dialog)
+
+    def _check_rotation(self) -> None:
+        if self._rotation_busy or sys.platform != "win32":
+            return
+        group = self.model_group.currentData()
+
+        async def check() -> Rotation:
+            return await rotate(find_cli(), group, antigravity_executable())
+
+        self._rotation_message(tr("Checking Antigravity quota…"))
+        self._run_rotation_action(
+            check(),
+            lambda result: self._active_message(
+                result.email,
+                "Switched to {account}." if result.switched else "{account} has quota remaining.",
+            ),
+        )
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -232,6 +581,18 @@ class AntigravityView(BaseView):
             return
         self.feedback.hide()
         self._profiles = profiles
+        self._sync_quota_timer()
+        can_rotate = sys.platform == "win32" and sum(p.has_signin for p in profiles) >= 2
+        self.auto_switch.setEnabled(can_rotate)
+        self.auto_switch.setToolTip(
+            "" if can_rotate else tr("Save at least two sign-ins to enable automatic switching.")
+        )
+        if not can_rotate:
+            self.auto_switch.setChecked(False)
+        elif self._hook_executable is not None:
+            with QSignalBlocker(self.auto_switch):
+                self.auto_switch.setChecked(hook_enabled(self._hook_executable))
+        self._sync_interruption_timer()
         self._show_accounts()
 
     def _failed(self, error: Exception) -> None:
@@ -281,6 +642,7 @@ class AntigravityView(BaseView):
                     (
                         "★ " + profile.alias if profile.preferred else profile.alias,
                         profile.email,
+                        self._sign_in_status(profile),
                         self._observation(profile),
                     ),
                 )
@@ -291,8 +653,13 @@ class AntigravityView(BaseView):
                 self.accounts.selectRow(index)
         self._show_selected()
 
+    def _sign_in_status(self, profile: AntigravityProfile) -> str:
+        if profile.email == self._active_email:
+            return tr("Active · Saved") if profile.has_signin else tr("Active")
+        return tr("Saved") if profile.has_signin else tr("Unsaved")
+
     @staticmethod
-    def _row(table, row: int, values: tuple[str, str, str]) -> QTableWidgetItem:
+    def _row(table, row: int, values: tuple[str, ...]) -> QTableWidgetItem:
         items = [QTableWidgetItem(value) for value in values]
         for column, item in enumerate(items):
             item.setToolTip(item.text())
@@ -313,6 +680,14 @@ class AntigravityView(BaseView):
         profile = self._select_profile()
         for button in (self.switch, self.pin, self.edit, self.remove):
             button.setEnabled(profile is not None)
+        self.switch.setText(
+            tr(
+                "Switch now"
+                if profile and profile.has_signin and sys.platform == "win32"
+                else "Switch manually"
+            )
+        )
+        self.switch.setEnabled(profile is not None and not self._rotation_busy)
         self.pin.setText(
             tr("Clear preferred" if profile and profile.preferred else "Set preferred")
         )
@@ -322,24 +697,93 @@ class AntigravityView(BaseView):
             if profile
             else tr("Model quotas")
         )
-        self.quotas.setRowCount(len(buckets))
-        for row, bucket in enumerate(buckets):
-            remaining = tr("Unknown")
+        self._update_quota_status(profile)
+        self._show_quota_rows(buckets)
+
+    def _update_quota_status(self, profile: AntigravityProfile | None) -> None:
+        if profile is None:
+            self.quota_status.hide()
+            return
+        if profile.email == self._active_email and self._monitoring_enabled:
+            cadence = tr(
+                "Auto-refresh every {seconds}s", seconds=self.quota_timer.interval() // 1000
+            )
+        elif profile.email == self._active_email:
+            cadence = tr("Auto-refresh paused")
+        else:
+            cadence = tr("Last recorded quota")
+        self.quota_status.setText(
+            tr("{status} · Updated {time}", status=cadence, time=self._observation(profile))
+            if profile.observed_at is not None
+            else cadence
+        )
+        self.quota_status.show()
+
+    def _show_quota_rows(self, buckets: tuple[QuotaBucket, ...]) -> None:
+        def order(bucket: QuotaBucket) -> tuple[int, str, int, str]:
+            group, _, window = bucket.name.partition("-")
+            return (
+                QUOTA_ORDER.get(group, len(QUOTA_ORDER)),
+                group,
+                0 if window == "5h" else 1,
+                window,
+            )
+
+        now = datetime.now(UTC)
+
+        def reset_label(bucket: QuotaBucket) -> str:
+            if bucket.disabled or bucket.reset is None or bucket.reset.year <= 1970:
+                return "—"
+            if bucket.reset <= now:
+                return tr("Awaiting refresh")
+            return format_timestamp(bucket.reset, year=False)
+
+        rows = tuple((bucket, reset_label(bucket)) for bucket in sorted(buckets, key=order))
+        if rows == self._shown_quotas:
+            return
+        self._shown_quotas = rows
+        self.quotas.setRowCount(0)
+        self.quotas.setRowCount(len(rows))
+        for row, (bucket, reset) in enumerate(rows):
+            group, _, window = bucket.name.partition("-")
+            title = tr(QUOTA_GROUPS[group]) if group in QUOTA_GROUPS else bucket.name
+            window_label = tr(QUOTA_WINDOWS[window]) if window in QUOTA_WINDOWS else "—"
+            self._row(self.quotas, row, (title, window_label, "", reset))
+            if reset == "—" and (reset_item := self.quotas.item(row, 3)) is not None:
+                reset_item.setToolTip(tr("Antigravity has not reported a reset time."))
+            meter = QWidget()
+            layout = QHBoxLayout(meter)
+            layout.setContentsMargins(8, 0, 8, 0)
             if bucket.disabled:
                 remaining = tr("Unavailable")
             elif bucket.fraction is not None:
-                remaining = f"{bucket.fraction:.2%}"
-            elif bucket.amount is not None:
-                remaining = f"{bucket.amount:,}"
-            self._row(
-                self.quotas,
-                row,
-                (
-                    bucket.name,
-                    remaining,
-                    format_timestamp(bucket.reset, year=False) if bucket.reset else "—",
-                ),
-            )
+                fraction = bucket.fraction
+                percent = (
+                    0 if fraction == 0 else 100 if fraction == 1 else min(99, round(fraction * 100))
+                )
+                remaining = (
+                    tr("<1%") if fraction > 0 and percent == 0 else tr("{value}%", value=percent)
+                )
+                bar = QProgressBar()
+                bar.setObjectName("AntigravityQuotaMeter")
+                bar.setProperty("low", fraction <= 0.1)
+                bar.setRange(0, 1000)
+                bar.setValue(round(fraction * 1000))
+                bar.setTextVisible(False)
+                bar.setFixedHeight(10)
+                bar.setAccessibleName(
+                    tr("{model} {window} quota left", model=title, window=window_label)
+                )
+                layout.addWidget(bar, 1)
+            else:
+                remaining = f"{bucket.amount:,}" if bucket.amount is not None else "—"
+            value = _text(remaining, "FieldTitle")
+            if bucket.fraction is not None and not bucket.disabled:
+                value.setMinimumWidth(value.fontMetrics().horizontalAdvance("100%"))
+                value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            layout.addWidget(value)
+            meter.setToolTip(remaining)
+            self.quotas.setCellWidget(row, 2, meter)
 
     def _edit(self, profile: AntigravityProfile | None = None) -> None:
         dialog = ProfileDialog(self, profile)
@@ -388,6 +832,9 @@ class AntigravityView(BaseView):
     def _show_switch(self) -> None:
         if not (profile := self._select_profile()):
             return
+        if profile.has_signin and sys.platform == "win32":
+            self._switch_selected_signin(profile)
+            return
         dialog, root = self._dialog(
             tr("Switch Antigravity account"),
             tr(
@@ -413,7 +860,36 @@ class AntigravityView(BaseView):
         root.addLayout(actions)
         dialog.show()
 
-    def _open_client(self, dialog: QDialog) -> None:
+    def _switch_selected_signin(self, profile: AntigravityProfile) -> None:
+        if self._rotation_busy:
+            return
+        if (
+            QMessageBox.question(
+                self,
+                tr("Switch Antigravity account"),
+                tr(
+                    "Switch to {account}? Antigravity App will restart if open. Finish any running work first.",
+                    account=profile.email,
+                ),
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        group = self.model_group.currentData()
+
+        async def activate() -> Rotation:
+            return await switch_saved(find_cli(), group, profile.email, antigravity_executable())
+
+        self._rotation_message(tr("Switching Antigravity sign-in…"))
+        self._run_rotation_action(
+            activate(),
+            lambda result: self._active_message(
+                result.email,
+                "Switched to {account}." if result.switched else "{account} is already signed in.",
+            ),
+        )
+
+    def _open_client(self, dialog: QWidget) -> None:
         path = antigravity_executable()
         try:
             if path is not None:

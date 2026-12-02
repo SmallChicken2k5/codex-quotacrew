@@ -73,7 +73,17 @@ To change the interface language, go to **Settings → General → Language** an
 
 ### Antigravity accounts
 
-Open **Antigravity → Add account** and enter each Google account email. Select a row to see its last quota snapshot by model group, mark it preferred, or choose **Switch manually** and complete Google sign-in in Antigravity. To receive quota, use **Connect CLI**, paste the command at the `agy` prompt and run `/usage`. The callback only updates a saved email. The table marks older snapshots as stale, and **Refresh** reloads local data. If you already use a custom Antigravity status line, save its command before replacing it.
+On Windows, **Antigravity → Add account** opens Antigravity. Complete Google sign-in there and return to QuotaCrew to select **Save signed-in account**. Use **Add email only** to create a profile for quota tracking without saving a sign-in. Select a row to see its last quota snapshot by model group, mark it preferred, or choose **Switch manually** and complete Google sign-in in Antigravity.
+
+You can also select **Save current sign-in** directly from the Antigravity tab. QuotaCrew protects each saved sign-in with Windows DPAPI under your Windows user. Removing an account also removes its saved sign-in from the current database. While monitoring is on, QuotaCrew refreshes quota for the active Antigravity account at the configured polling interval. Select **Refresh quota** to check immediately. Saved accounts show their last recorded quota until they are active or verified during a switch.
+
+After saving two sign-ins, enable **Auto-switch** and keep QuotaCrew monitoring active. QuotaCrew registers an Antigravity Stop hook to detect interrupted App conversations. When the App reports a model quota error and a fresh quota check confirms it, QuotaCrew waits for conversations to become idle, verifies a backup sign-in, and attempts one continuation in the original conversation. QuotaCrew reopens the App when the continuation finishes. To switch on demand, select a model group and choose **Check quota and switch**. Use **Connect CLI** to receive quota from an interactive `agy` session. If you use a custom Antigravity status line, save its command before replacing it.
+
+Select a saved account and choose **Switch now** to activate it immediately. QuotaCrew asks Antigravity App to quit normally and reopens it after activating the saved session. Quota-driven switching also restarts the App when a change is needed. Close the Antigravity IDE and any independent `agy` sessions before switching because they share the Windows sign-in. QuotaCrew checks each candidate with `/usage` and restores the original sign-in if no candidate can be used.
+
+From a terminal, close Antigravity clients before using `cx antigravity rotate gemini` or `cx antigravity rotate 3p` to check and switch by group. Use `cx antigravity capture` to save a sign-in. `--agy` accepts an explicit path to `agy.exe`.
+
+Use `cx antigravity run gemini --model gemini-4-neon-high "Your prompt"` to check and switch automatically before each managed prompt. Use `agy models` to find a model available to your account and pick its quota group. Each invocation starts a CLI conversation with paid overages disabled for the initial prompt. Add `--continue-on-quota` to have QuotaCrew attempt one continuation in that conversation after a verified quota error. The option applies to turns started with `cx antigravity run`.
 
 Version 0.4.0 upgrades the account database. Keep this version installed after upgrading; older versions cannot open the upgraded database. If an existing profile needs ownership verification, use **Verify account again** from its actions menu.
 

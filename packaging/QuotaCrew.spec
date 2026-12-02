@@ -24,6 +24,9 @@ _notices = runpy.run_path(str(_root / "scripts/bundle_licenses.py"))["collect_no
     _root, extras=("gui", "store") if _store_build else ("gui",),
 )
 _hidden = collect_submodules("codex_account_manager")
+if sys.platform == "win32":
+    # CredRead imports this dynamically when it converts the last-written timestamp.
+    _hidden.append("win32timezone")
 if _store_build:
     from winrt.windows.applicationmodel import StartupTask
     _hidden += collect_submodules("winrt")

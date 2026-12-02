@@ -141,7 +141,7 @@ async def test_cli_process_saves_snapshot_through_stdin(migrated_db):
 
 
 async def test_manual_switch_and_quota_view(qt_app, migrated_db, monkeypatch):
-    from PySide6.QtWidgets import QLineEdit, QPushButton
+    from PySide6.QtWidgets import QLabel, QLineEdit, QProgressBar, QPushButton
     from scripts.render_preview import PreviewRunner
 
     from codex_account_manager.gui import antigravity as ui
@@ -174,8 +174,10 @@ async def test_manual_switch_and_quota_view(qt_app, migrated_db, monkeypatch):
         view._loaded(await store.list())
         assert view.accounts.rowCount() == 2
         assert view.accounts.item(0, 0).text() == "★ Studio"
-        assert view.accounts.item(0, 2).text().startswith("Stale")
-        assert view.quotas.item(0, 1).text() == "49.00%"
+        assert view.accounts.item(0, 3).text().startswith("Stale")
+        meter = view.quotas.cellWidget(0, 2)
+        assert meter.findChild(QLabel).text() == "49%"
+        assert meter.findChild(QProgressBar).value() == 490
         view.switch.click()
         switch = next(iter(view._dialogs))
         assert switch.findChild(QLineEdit).text() == "b@example.test"
@@ -189,7 +191,8 @@ async def test_manual_switch_and_quota_view(qt_app, migrated_db, monkeypatch):
         assert len(calls) == 1
         switch.close()
         view.search.setText("personal")
-        assert view.accounts.rowCount() == 1 and view.quotas.item(0, 1).text() == "0.00%"
+        assert view.accounts.rowCount() == 1
+        assert view.quotas.cellWidget(0, 2).findChild(QLabel).text() == "0%"
         view.search.setText("missing")
         assert not view.switch.isEnabled()
         window.nav.setCurrentRow(0)
@@ -197,4 +200,144 @@ async def test_manual_switch_and_quota_view(qt_app, migrated_db, monkeypatch):
     finally:
         window.dispose()
         window.deleteLater()
+        qt_app.processEvents()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Antigravity controls")
+async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
+    qt_app, migrated_db, monkeypatch
+):
+    from dataclasses import replace
+
+    from PySide6.QtWidgets import QLineEdit, QMessageBox, QPushButton
+    from scripts.render_preview import PreviewRunner
+
+    from codex_account_manager.antigravity_rotation import QuotaRefresh, Rotation
+    from codex_account_manager.gui import antigravity as ui
+
+    class CapturingRunner(PreviewRunner):
+        pending = None
+
+        def submit(self, coro, on_result=None, on_error=None):
+            assert self.pending is None
+            self.pending = (coro, on_result)
+
+        async def finish(self):
+            coro, callback = self.pending
+            self.pending = None
+            callback(await coro)
+
+    runner = CapturingRunner()
+    view = ui.AntigravityView(runner)
+    captured = []
+    checked = []
+    opened = []
+    switched = []
+    refreshed = []
+    executable = Path("agy.exe")
+
+    async def capture():
+        captured.append(True)
+        await view.store.save("a@example.test", "Personal")
+        return "a@example.test"
+
+    async def rotate(path, group, desktop):
+        checked.append((path, group))
+        return Rotation("b@example.test", True)
+
+    async def switch_saved(path, group, email, desktop):
+        switched.append((path, group, email))
+        return Rotation(email, True)
+
+    async def refresh_quota(path, group):
+        refreshed.append((path, group))
+        return QuotaRefresh("a@example.test", False)
+
+    monkeypatch.setattr(ui, "capture_signin", capture)
+    monkeypatch.setattr(ui, "find_cli", lambda: executable)
+    monkeypatch.setattr(ui, "rotate", rotate)
+    monkeypatch.setattr(ui, "switch_saved", switch_saved)
+    monkeypatch.setattr(ui, "refresh_quota", refresh_quota)
+    monkeypatch.setattr(
+        ui, "antigravity_executable", lambda: Path("C:/Antigravity/Antigravity.exe")
+    )
+    monkeypatch.setattr(ui, "launch_from_explorer", lambda path, _: opened.append(path))
+    monkeypatch.setattr(ui.QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    try:
+        view.add.click()
+        dialog = next(iter(view._dialogs))
+        assert opened == [Path("C:/Antigravity/Antigravity.exe")]
+        assert not dialog.findChildren(QLineEdit)
+        assert not captured
+        save_button = next(
+            button
+            for button in dialog.findChildren(QPushButton)
+            if button.text() == "Save signed-in account"
+        )
+        save_button.click()
+        await runner.finish()
+        await runner.finish()
+        assert captured == [True]
+        assert not view._dialogs
+        assert view.rotation_feedback.text() == "Sign-in saved for a@example.test."
+        assert not view.auto_switch.isEnabled()
+
+        await view.store.save("b@example.test", "Backup")
+        view._loaded([replace(profile, has_signin=True) for profile in await view.store.list()])
+        assert view.accounts.item(0, 2).text() == "Saved"
+        assert view.auto_switch.isEnabled()
+        view.set_monitoring_enabled(True)
+        view.set_poll_interval(45)
+        assert view.quota_timer.isActive() and view.quota_timer.interval() == 45000
+        timer_id = view.quota_timer.id()
+        view.set_poll_interval(45)
+        view.set_monitoring_enabled(True)
+        assert view.quota_timer.id() == timer_id
+        assert not view.auto_switch.isChecked()
+        record_statusline(
+            {
+                **status("a@example.test", 0.48),
+                "quota": {
+                    "3p-weekly": {
+                        "remaining_fraction": 1,
+                        "reset_time": "1970-01-01T00:00:00Z",
+                    }
+                },
+            }
+        )
+        view.quota_timer.timeout.emit()
+        await runner.finish()
+        await runner.finish()
+        assert refreshed == [(executable, "gemini")] and not checked and not switched
+        assert view.rotation_feedback.text() == "Quota refreshed for a@example.test."
+        view.accounts.selectRow(1)
+        assert view.quotas.item(0, 0).text() == "Claude / GPT"
+        assert view.quotas.item(0, 1).text() == "7 days"
+        assert view.quotas.item(0, 3).text() == "—"
+        view._loaded([replace(profile, has_signin=True) for profile in await view.store.list()])
+        view.auto_switch.click()
+        assert view.quota_timer.isActive()
+        view.set_monitoring_enabled(False)
+        assert not view.quota_timer.isActive()
+        view.auto_switch.setChecked(False)
+
+        view.model_group.setCurrentIndex(1)
+        view.check_switch.click()
+        await runner.finish()
+        await runner.finish()
+        assert checked == [(executable, "3p")]
+        assert view.rotation_feedback.text() == "Switched to b@example.test."
+
+        view._loaded([replace(profile, has_signin=True) for profile in await view.store.list()])
+        assert view.switch.text() == "Switch now"
+        assert view.accounts.currentRow() >= 0
+        selected = view.accounts.item(view.accounts.currentRow(), 1).text()
+        view.switch.click()
+        await runner.finish()
+        await runner.finish()
+        assert switched == [(executable, "3p", selected)]
+        assert view.rotation_feedback.text() == f"Switched to {selected}."
+    finally:
+        view.quota_timer.stop()
+        view.deleteLater()
         qt_app.processEvents()

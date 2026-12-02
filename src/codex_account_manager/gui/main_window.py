@@ -292,6 +292,7 @@ class MainWindow(QMainWindow):
         self.conversations.tracking_reset.connect(self._tracking_reset)
         self.accounts_view = AccountsView(self.runner, self.accounts)
         self.antigravity = AntigravityView(self.runner)
+        self.antigravity.refresh()
         self.accounts_view.auto_switch_changed.connect(self.dashboard.set_auto_switch_enabled)
         self.accounts_view.preferred_profile_changed.connect(self.dashboard.set_preferred_profile)
         self.accounts_view.load_preferred_profile()
@@ -329,6 +330,7 @@ class MainWindow(QMainWindow):
         self.settings.interval.valueChanged.connect(
             lambda _value: self._policy_changed(self.settings.policy.currentData())
         )
+        self.settings.interval.valueChanged.connect(self.antigravity.set_poll_interval)
         self.settings.monitoring_changed.connect(self._monitoring_changed)
         self.settings.background_changed.connect(self._background_changed)
         self.power_view.controls.status_changed.connect(self._power_status)
@@ -381,6 +383,8 @@ class MainWindow(QMainWindow):
         if not enabled and self._monitor_enabled and target is not None and target.mode != "timer":
             self.power_view.controls.cancel()
         self._monitor_enabled = enabled
+        self.antigravity.set_poll_interval(self.settings.interval.value())
+        self.antigravity.set_monitoring_enabled(enabled)
         self._policy_changed(self.settings.policy.currentData())
         if hasattr(self, "tray"):
             self._update_tray_status()
@@ -1024,6 +1028,7 @@ class MainWindow(QMainWindow):
 
     def dispose(self) -> None:
         self.updates.stop()
+        self.antigravity.set_monitoring_enabled(False)
         if hasattr(self, "work_timer"):
             self.work_timer.stop()
         self.power_view.controls.cancel()

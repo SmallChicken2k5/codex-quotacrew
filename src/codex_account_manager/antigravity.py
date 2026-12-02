@@ -79,6 +79,7 @@ class AntigravityProfile:
     preferred: bool
     observed_at: int | None
     quota: tuple[QuotaBucket, ...]
+    has_signin: bool = False
 
 
 class AntigravityProfiles:
@@ -88,15 +89,20 @@ class AntigravityProfiles:
         async with connect() as db:
             rows = await (
                 await db.execute(
-                    "SELECT email, alias, preferred, observed_at, quota "
+                    "SELECT email, alias, preferred, observed_at, quota, saved_signin IS NOT NULL "
                     "FROM antigravity_profiles ORDER BY preferred DESC, alias COLLATE NOCASE, email"
                 )
             ).fetchall()
         return [
             AntigravityProfile(
-                email, alias, bool(preferred), observed, parse_buckets(json.loads(quota or "{}"))
+                email,
+                alias,
+                bool(preferred),
+                observed,
+                parse_buckets(json.loads(quota or "{}")),
+                bool(has_signin),
             )
-            for email, alias, preferred, observed, quota in rows
+            for email, alias, preferred, observed, quota, has_signin in rows
         ]
 
     async def save(self, email: str, alias: str, *, existing: bool = False) -> None:
