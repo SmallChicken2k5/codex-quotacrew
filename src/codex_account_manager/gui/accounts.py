@@ -71,7 +71,7 @@ class AccountsView(BaseView):
         self.add_button = add
         self._root.addWidget(
             view_header(
-                tr("Accounts"),
+                "Codex",
                 tr("Sign in through Codex or import an existing auth.json file."),
                 add,
             )

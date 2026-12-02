@@ -58,7 +58,7 @@ log = get_logger(__name__)
 
 _NAV = [
     ("Overview", "home"),
-    ("Accounts", "accounts"),
+    ("Codex", "codex"),
     ("Jobs", "list"),
     ("Activity", "history"),
     ("Goals", "goals"),
@@ -66,7 +66,7 @@ _NAV = [
     ("Settings", "settings"),
     ("Help", "help"),
     ("Shutdown", "power"),
-    ("Antigravity", "quota"),
+    ("Antigravity", "antigravity"),
 ]
 
 
@@ -126,7 +126,7 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(view)
         self.back_to_settings = QPushButton(tr("Back to settings"))
         self.back_to_settings.setObjectName("Ghost")
-        self.back_to_settings.clicked.connect(lambda: self._on_nav(6))
+        self.back_to_settings.clicked.connect(lambda: self._navigate(6))
         self.back_to_settings.hide()
         self.topbar = QFrame()
         self.topbar.setObjectName("Topbar")
@@ -228,17 +228,17 @@ class MainWindow(QMainWindow):
     def _build_sidebar(self) -> QWidget:
         side = QWidget()
         side.setObjectName("Sidebar")
-        side.setFixedWidth(248)
+        side.setFixedWidth(224)
         layout = QVBoxLayout(side)
         self._sidebar_layout = layout
         layout.setContentsMargins(16, 24, 16, 20)
-        layout.setSpacing(10)
+        layout.setSpacing(6)
 
         brand = QHBoxLayout()
         brand.setContentsMargins(0, 0, 0, 0)
         brand.setSpacing(12)
         logo = QLabel()
-        logo.setPixmap(app_icon(56).pixmap(56, 56))
+        logo.setPixmap(app_icon(44).pixmap(44, 44))
         self.brand_logo = logo
         name = label("QuotaCrew", "Brand", elide=True)
         self.brand_name = name
@@ -246,7 +246,13 @@ class MainWindow(QMainWindow):
         brand.addWidget(name, 1)
         brand.addStretch()
         layout.addLayout(brand)
-        layout.addSpacing(40)
+        layout.addSpacing(22)
+
+        self.sidebar_actions: dict[int, tuple[QPushButton, str]] = {}
+        layout.addWidget(label(tr("Providers"), "NavSection"))
+        for index in (1, 9):
+            layout.addWidget(self._sidebar_button(index))
+        layout.addSpacing(12)
 
         self.nav = QListWidget()
         self.nav.setObjectName("Nav")
@@ -255,25 +261,13 @@ class MainWindow(QMainWindow):
             item = QListWidgetItem(spaced_icon(glyph, DARK.muted, 24), tr(title))
             item.setSizeHint(QSize(0, 48))
             self.nav.addItem(item)
-        for row in (4, 5, 6, 7, 8):
+        for row in (1, 4, 5, 6, 7, 8, 9):
             self.nav.item(row).setHidden(True)
         self.nav.currentRowChanged.connect(self._on_nav)
         layout.addWidget(self.nav, 1)
 
-        self.sidebar_actions = {}
-        for text, index, glyph in (
-            ("Settings", 6, "settings"),
-            ("Shutdown", 8, "power"),
-            ("Help", 7, "help"),
-        ):
-            button = QPushButton(tr(text))
-            button.setIcon(spaced_icon(glyph, DARK.muted, 22))
-            button.setIconSize(QSize(34, 22))
-            button.setObjectName("SidebarAction")
-            button.setCheckable(True)
-            self.sidebar_actions[index] = (button, glyph)
-            button.clicked.connect(lambda _checked=False, page=index: self.nav.setCurrentRow(page))
-            layout.addWidget(button)
+        for index in (6, 8, 7):
+            layout.addWidget(self._sidebar_button(index))
         self.power_badge = label(tr("Shutdown plan active"), "Pill")
         self.power_badge.setProperty("tone", "warning")
         self.power_badge.setWordWrap(True)
@@ -281,6 +275,17 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.power_badge)
 
         return side
+
+    def _sidebar_button(self, index: int) -> QPushButton:
+        title, glyph = _NAV[index]
+        button = QPushButton(tr(title))
+        button.setIcon(spaced_icon(glyph, DARK.muted, 22))
+        button.setIconSize(QSize(34, 22))
+        button.setObjectName("SidebarAction")
+        button.setCheckable(True)
+        self.sidebar_actions[index] = (button, glyph)
+        button.clicked.connect(lambda: self._navigate(index))
+        return button
 
     def _build_views(self) -> None:
         self.dashboard = DashboardView(self.runner, self.accounts, self._switch)
@@ -307,6 +312,8 @@ class MainWindow(QMainWindow):
         self.goals = GoalsView(self.runner)
         self.diagnostics = DiagnosticsView(self.runner)
         self.settings = SettingsView(self.runner, self._apply_theme)
+        self.settings.antigravity_requested.connect(lambda: self._navigate(9))
+        self.settings.antigravity_cli_requested.connect(self._open_antigravity_cli)
         from codex_account_manager.gui.updates import UpdatesPanel
 
         self.updates = UpdatesPanel(
@@ -587,12 +594,19 @@ class MainWindow(QMainWindow):
         self._views[self.stack.currentIndex()].refresh()
 
     def _open_tool(self, index: int) -> None:
-        with QSignalBlocker(self.nav):
-            self.nav.setCurrentRow(6)
-            self.stack.setCurrentIndex(index)
-            self.topbar.show()
-            self.back_to_settings.show()
-        self._views[index].refresh()
+        self._navigate(index)
+
+    def _open_antigravity_cli(self) -> None:
+        self._navigate(9)
+        self.antigravity.show_setup()
+
+    def _navigate(self, row: int) -> None:
+        if self.nav.currentRow() != row:
+            self.nav.setCurrentRow(row)
+        elif self.stack.currentIndex() != row:
+            self._on_nav(row)
+        else:
+            self._style_navigation(row)
 
     def _save_note(self, thread_id: str) -> None:
         self._open_tool(4)
@@ -652,7 +666,7 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(row)
         self._style_navigation(row)
         view = self._views[row]
-        self.topbar.setVisible(view is not self.antigravity)
+        self.topbar.setVisible(row in (0, 1, 2))
         if hasattr(view, "refresh"):
             view.refresh()
 
@@ -1133,7 +1147,7 @@ class MainWindow(QMainWindow):
         return self.updates.preparing
 
     def _show_updates(self) -> None:
-        self.nav.setCurrentRow(6)
+        self._navigate(6)
         self.settings.tabs.setCurrentWidget(self.updates)
         self._show()
 

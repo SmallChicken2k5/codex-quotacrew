@@ -70,7 +70,8 @@ QFrame#Topbar QLabel#Caption {{ font-size: 13px; }}
 QPushButton#MonitorButton {{ background: transparent; font-size: 14px; }}
 QFrame#DetailRow {{ border-bottom: 1px solid {p.border}; }}
 QSplitter::handle {{ background: transparent; width: 16px; }}
-QPushButton#SidebarAction {{ text-align: left; background: transparent; border: none; padding: 12px 12px; min-height: 32px; font-size: 14px; }}
+QLabel#NavSection {{ color: {p.muted}; font-size: 12px; font-weight: 600; padding: 0 12px 3px; }}
+QPushButton#SidebarAction {{ text-align: left; background: transparent; border: none; padding: 8px 12px; min-height: 26px; font-size: 14px; }}
 QPushButton#SidebarAction:hover {{ background: {p.surface_alt}; }}
 QPushButton#SidebarAction:checked {{ background: {selected_bg}; color: {p.primary}; border-left: 3px solid {p.primary}; }}
 QLabel#HeroTitle {{ font-size: 22px; font-weight: 600; }}

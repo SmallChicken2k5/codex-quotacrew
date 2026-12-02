@@ -72,6 +72,18 @@ def parse_buckets(value: object) -> tuple[QuotaBucket, ...]:
     return tuple(sorted(buckets, key=lambda bucket: bucket.name))
 
 
+ANTIGRAVITY_PLANS = {
+    "free": "Free",
+    "plus": "Google AI Plus",
+    "pro_trial": "Google AI Pro (trial)",
+    "pro": "Google AI Pro",
+    "ultra": "Google AI Ultra",
+    "ultra_5x": "Google AI Ultra 5×",
+    "ultra_20x": "Google AI Ultra 20×",
+    "enterprise": "Gemini Enterprise",
+}
+
+
 @dataclass(frozen=True)
 class AntigravityProfile:
     email: str
@@ -80,6 +92,7 @@ class AntigravityProfile:
     observed_at: int | None
     quota: tuple[QuotaBucket, ...]
     has_signin: bool = False
+    plan: str | None = None
 
 
 class AntigravityProfiles:
@@ -89,7 +102,7 @@ class AntigravityProfiles:
         async with connect() as db:
             rows = await (
                 await db.execute(
-                    "SELECT email, alias, preferred, observed_at, quota, saved_signin IS NOT NULL "
+                    "SELECT email, alias, preferred, observed_at, quota, saved_signin IS NOT NULL, plan "
                     "FROM antigravity_profiles ORDER BY preferred DESC, alias COLLATE NOCASE, email"
                 )
             ).fetchall()
@@ -101,11 +114,14 @@ class AntigravityProfiles:
                 observed,
                 parse_buckets(json.loads(quota or "{}")),
                 bool(has_signin),
+                plan if plan in ANTIGRAVITY_PLANS else None,
             )
-            for email, alias, preferred, observed, quota, has_signin in rows
+            for email, alias, preferred, observed, quota, has_signin, plan in rows
         ]
 
-    async def save(self, email: str, alias: str, *, existing: bool = False) -> None:
+    async def save(
+        self, email: str, alias: str, *, existing: bool = False, plan: str | None = None
+    ) -> None:
         from codex_account_manager.storage.database import connect
 
         identity = normalize_email(email)
@@ -114,16 +130,20 @@ class AntigravityProfiles:
         alias = alias.strip() or identity
         if len(alias) > 254 or not alias.isprintable():
             raise ValueError("Enter a valid account label.")
+        if plan and plan not in ANTIGRAVITY_PLANS:
+            raise ValueError("Unknown plan")
         async with connect() as db:
             if existing:
                 await db.execute(
-                    "UPDATE antigravity_profiles SET alias = ? WHERE email = ?", (alias, identity)
+                    "UPDATE antigravity_profiles "
+                    "SET alias = ?, plan = NULLIF(COALESCE(?, plan), '') WHERE email = ?",
+                    (alias, plan, identity),
                 )
             else:
                 try:
                     await db.execute(
-                        "INSERT INTO antigravity_profiles (email, alias) VALUES (?, ?)",
-                        (identity, alias),
+                        "INSERT INTO antigravity_profiles (email, alias, plan) VALUES (?, ?, ?)",
+                        (identity, alias, plan or None),
                     )
                 except sqlite3.IntegrityError:
                     raise ValueError("This Antigravity account is already saved.") from None

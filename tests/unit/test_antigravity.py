@@ -34,7 +34,7 @@ def status(email, remaining=0.43):
 
 async def test_profiles_keep_independent_quota_and_one_preference(migrated_db):
     store = AntigravityProfiles()
-    await store.save("A@example.test", "Personal")
+    await store.save("A@example.test", "Personal", plan="ultra_5x")
     await store.save("B@example.test", "Studio")
     with pytest.raises(ValueError, match="already saved"):
         await store.save("a@EXAMPLE.test", "Duplicate")
@@ -49,6 +49,10 @@ async def test_profiles_keep_independent_quota_and_one_preference(migrated_db):
     await store.save("a@example.test", "Renamed", existing=True)
     profiles = {profile.email: profile for profile in await AntigravityProfiles().list()}
     assert profiles["a@example.test"].alias == "Renamed"
+    assert profiles["a@example.test"].plan == "ultra_5x"
+    assert profiles["b@example.test"].plan is None
+    await store.save("a@example.test", "Renamed", existing=True, plan="")
+    assert next(p for p in await store.list() if p.email == "a@example.test").plan is None
     assert profiles["a@example.test"].quota[0].fraction == 0
     assert profiles["b@example.test"].quota[0].fraction == 0.43
     assert profiles["b@example.test"].quota[0].reset.isoformat() == "2026-11-28T10:15:00+00:00"
@@ -142,7 +146,7 @@ async def test_cli_process_saves_snapshot_through_stdin(migrated_db):
 
 
 async def test_manual_switch_and_quota_view(qt_app, migrated_db, monkeypatch):
-    from PySide6.QtWidgets import QLabel, QLineEdit, QProgressBar, QPushButton
+    from PySide6.QtWidgets import QLabel, QLineEdit, QProgressBar, QPushButton, QScrollArea
     from scripts.render_preview import PreviewRunner
 
     from codex_account_manager.gui import antigravity as ui
@@ -150,7 +154,7 @@ async def test_manual_switch_and_quota_view(qt_app, migrated_db, monkeypatch):
 
     store = AntigravityProfiles()
     await store.save("a@example.test", "Personal")
-    await store.save("b@example.test", "Studio")
+    await store.save("b@example.test", "Studio", plan="ultra_20x")
     await store.toggle_preferred("b@example.test")
     time_before = time.time() - 3600
     with monkeypatch.context() as clock:
@@ -173,9 +177,23 @@ async def test_manual_switch_and_quota_view(qt_app, migrated_db, monkeypatch):
         view = window.antigravity
         assert window.stack.currentWidget() is view and window.topbar.isHidden()
         view._loaded(await store.list())
+        window.resize(1040, 700)
+        window.show()
+        qt_app.processEvents()
+        scroll = view.findChild(QScrollArea)
+        assert scroll.horizontalScrollBar().maximum() == 0
+        assert view.accounts.geometry().bottom() < view.switch.geometry().top()
+        scroll.ensureWidgetVisible(view.reload_quota)
+        assert (
+            scroll.viewport()
+            .rect()
+            .contains(view.reload_quota.mapTo(scroll.viewport(), view.reload_quota.rect().center()))
+        )
         assert view.accounts.rowCount() == 2
-        assert view.accounts.item(0, 0).text() == "★ Studio"
-        assert view.accounts.item(0, 3).text().startswith("Stale")
+        assert view.accounts.item(0, 0).text() == "Studio"
+        assert not view.accounts.item(0, 0).icon().isNull()
+        assert view.accounts.cellWidget(0, 2).findChild(QLabel).text() == "Google AI Ultra 20×"
+        assert view.accounts.item(0, 4).text().startswith("Stale")
         meter = view.quotas.cellWidget(0, 2)
         assert meter.findChild(QLabel).text() == "49%"
         assert meter.findChild(QProgressBar).value() == 490
@@ -294,7 +312,7 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
             await db.execute("UPDATE antigravity_profiles SET saved_signin = ?", (b"fixture",))
             await db.commit()
         view._loaded([replace(profile, has_signin=True) for profile in await view.store.list()])
-        assert view.accounts.item(0, 2).text() == "Saved"
+        assert view.accounts.item(0, 3).text() == "Saved"
         assert view.auto_switch.isEnabled()
         view.set_monitoring_enabled(True)
         view.set_poll_interval(45)
@@ -333,8 +351,12 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
         view.accounts.selectRow(backup_row)
         assert view.quota_status.text() == "Auto-refresh every 5 min"
         view.reload_quota.click()
+        assert not any(
+            button.isEnabled() for button in (view.switch, view.pin, view.edit, view.remove)
+        )
         await runner.finish()
         await runner.finish()
+        assert view.edit.isEnabled() and view.switch.isEnabled()
         assert refreshed_backups == [(executable, "b@example.test")]
         assert view._active_email == "a@example.test"
         view._loaded([replace(profile, has_signin=True) for profile in await view.store.list()])

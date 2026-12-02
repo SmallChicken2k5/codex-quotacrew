@@ -125,6 +125,21 @@ def make_icon(name: str, color: str, size: int = 20) -> QIcon:
         path.moveTo(m, s * 0.5)
         path.cubicTo(s * 0.35, m, s * 0.65, s - m, s - m, s * 0.5)
         p.drawPath(path)
+    elif name == "codex":
+        path = QPainterPath()
+        path.moveTo(s * 0.23, s * 0.31)
+        path.lineTo(s * 0.44, s * 0.5)
+        path.lineTo(s * 0.23, s * 0.67)
+        p.drawPath(path)
+        p.drawLine(QLineF(s * 0.52, s * 0.67, s * 0.77, s * 0.67))
+        p.drawRoundedRect(QRectF(m * 0.5, s * 0.17, s - m, s * 0.66), s * 0.12, s * 0.12)
+    elif name == "antigravity":
+        p.save()
+        p.translate(s * 0.5, s * 0.5)
+        p.rotate(-42)
+        p.drawEllipse(QRectF(-s * 0.43, -s * 0.21, s * 0.86, s * 0.42))
+        p.restore()
+        p.drawEllipse(QRectF(s * 0.43, s * 0.43, s * 0.14, s * 0.14))
     elif name == "quota":
         p.drawEllipse(QRectF(m, m, s - 2 * m, s * 0.24))
         for y in (s * 0.38, s * 0.60):

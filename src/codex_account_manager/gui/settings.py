@@ -27,7 +27,7 @@ from codex_account_manager.gui.i18n import (
 )
 from codex_account_manager.gui.locales import LOCALES
 from codex_account_manager.gui.view_base import BaseView, setting_row, view_header
-from codex_account_manager.gui.widgets import ComboBox, ToggleSwitch
+from codex_account_manager.gui.widgets import ComboBox, ToggleSwitch, label
 from codex_account_manager.monitoring.warmup import parse_times
 from codex_account_manager.storage.repositories import SettingsRepository
 
@@ -38,6 +38,8 @@ class SettingsView(BaseView):
     background_changed = Signal(bool)
     diagnostics_requested = Signal()
     notes_requested = Signal()
+    antigravity_requested = Signal()
+    antigravity_cli_requested = Signal()
     continuation_changed = Signal()
 
     def __init__(self, runner: AsyncRunner, on_theme_toggle: Callable[[bool], None], palette=DARK):
@@ -72,7 +74,31 @@ class SettingsView(BaseView):
         cont_layout.setSpacing(8)
 
         self.tabs.addTab(general_scroll, tr("General"))
-        self.tabs.addTab(cont_scroll, tr("Continuity"))
+        self.tabs.addTab(cont_scroll, "Codex")
+
+        antigravity = QWidget()
+        antigravity.setObjectName("PagePanel")
+        antigravity_layout = QVBoxLayout(antigravity)
+        antigravity_layout.setContentsMargins(24, 20, 24, 20)
+        antigravity_layout.setSpacing(8)
+        open_accounts = QPushButton(tr("Manage Antigravity accounts"))
+        open_accounts.clicked.connect(self.antigravity_requested.emit)
+        setting_row(
+            antigravity_layout,
+            tr("Accounts and quota"),
+            tr("Manage sign-ins, refresh a selected account, or configure Auto-switch."),
+            open_accounts,
+        )
+        connect_cli = QPushButton(tr("Connect CLI"))
+        connect_cli.clicked.connect(self.antigravity_cli_requested.emit)
+        setting_row(
+            antigravity_layout,
+            tr("CLI status line"),
+            tr("Send Antigravity CLI quota reports to QuotaCrew."),
+            connect_cli,
+        )
+        antigravity_layout.addStretch()
+        self.tabs.addTab(antigravity, "Antigravity")
 
         self._root.addWidget(self.tabs, 1)
 
@@ -94,7 +120,36 @@ class SettingsView(BaseView):
             tr("Checks are on by default for new installations. Pause them here at any time."),
             self.monitoring,
         )
+        self.interval = QSpinBox()
+        self.interval.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.interval.setRange(30, 3600)
+        self.interval.setSingleStep(30)
+        self.interval.setSuffix(tr(" seconds"))
+        self.interval.setValue(60)
+        self.interval.editingFinished.connect(self._save_interval)
+        setting_row(
+            general_layout,
+            tr("Check interval"),
+            tr(
+                "Applies to Codex and the active Antigravity account. Saved backup quotas refresh separately."
+            ),
+            self.interval,
+        )
 
+        cont_layout.addWidget(label(tr("Account switching"), "H2"))
+        self.policy.setToolTip(
+            tr(
+                "Smart switching considers available quota and upcoming resets when a switch is needed."
+            )
+        )
+        setting_row(
+            cont_layout,
+            tr("Switch policy"),
+            tr(
+                "Account switching works without Desktop. An installed Desktop app is restarted to reload its account."
+            ),
+            self.policy,
+        )
         self.warmup_mode = ComboBox()
         for title, mode in (
             ("Off", "off"),
@@ -103,7 +158,7 @@ class SettingsView(BaseView):
         ):
             self.warmup_mode.addItem(tr(title), mode)
         setting_row(
-            general_layout,
+            cont_layout,
             tr("Warm up all accounts"),
             tr("With monitoring on, send one small request per eligible account. This uses quota."),
             self.warmup_mode,
@@ -115,27 +170,13 @@ class SettingsView(BaseView):
         self.warmup_times.setMaxLength(170)
         self.warmup_times.setEnabled(False)
         setting_row(
-            general_layout,
+            cont_layout,
             tr("Warm-up times"),
             tr("Local time in HH:MM format. Separate multiple times with commas."),
             self.warmup_times,
         )
         self.warmup_mode.currentIndexChanged.connect(self._save_warmup_mode)
         self.warmup_times.editingFinished.connect(self._save_warmup_times)
-
-        self.policy.setToolTip(
-            tr(
-                "Smart switching considers available quota and upcoming resets when a switch is needed."
-            )
-        )
-        setting_row(
-            general_layout,
-            tr("Switch policy"),
-            tr(
-                "Account switching works without Desktop. An installed Desktop app is restarted to reload its account."
-            ),
-            self.policy,
-        )
 
         self.background = ToggleSwitch(tr("Keep running in the tray"))
         self.background.toggled.connect(self._save_background)
@@ -187,8 +228,8 @@ class SettingsView(BaseView):
             tools.addWidget(button)
         tools.addStretch()
         general_layout.addLayout(tools)
-        general_layout.addStretch()
-
+        cont_layout.addSpacing(20)
+        cont_layout.addWidget(label(tr("Conversation continuation"), "H2"))
         self.auto_continue = ToggleSwitch(tr("Auto continue"))
         self.auto_continue.setAccessibleName(tr("Continue interrupted work after switching"))
         self.auto_continue.setToolTip(
@@ -246,35 +287,23 @@ class SettingsView(BaseView):
             self.ide_refresh,
         )
 
-        self.interval = QSpinBox()
-        self.interval.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.interval.setRange(30, 3600)
-        self.interval.setSingleStep(30)
-        self.interval.setSuffix(tr(" seconds"))
-        self.interval.setValue(60)
-        self.interval.editingFinished.connect(self._save_interval)
-        setting_row(
-            cont_layout,
-            tr("Check interval"),
-            tr("30–3600 seconds. Changes apply immediately."),
-            self.interval,
-        )
-        cont_layout.addStretch()
-
         from codex_account_manager.gui.cli_setup import CliSetup
 
         self.cli = CliSetup(runner)
-        general_layout.addSpacing(12)
-        general_layout.addWidget(self.cli)
+        cont_layout.addSpacing(20)
+        cont_layout.addWidget(label(tr("Connections"), "H2"))
+        cont_layout.addWidget(self.cli)
         from codex_account_manager.gui.desktop_setup import DesktopSetup, IDESetup
 
         self.desktop = DesktopSetup(runner)
-        general_layout.addWidget(self.desktop)
+        cont_layout.addWidget(self.desktop)
         self.ide = IDESetup(runner)
-        general_layout.addWidget(self.ide)
+        cont_layout.addWidget(self.ide)
+        cont_layout.addStretch()
         from codex_account_manager.gui.shortcuts import ShortcutPanel
 
         general_layout.addWidget(ShortcutPanel(runner))
+        general_layout.addStretch()
         self._load()
 
     def _load(self) -> None:

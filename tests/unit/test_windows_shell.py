@@ -169,12 +169,18 @@ def test_frozen_standalone_shortcut_keeps_executable_icon(tmp_path, monkeypatch)
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(windows_shell.package, "current_package", lambda: None)
     path = windows_shell.create_desktop_shortcut(destination=tmp_path)
-    shortcut = pythoncom.CoCreateInstance(
-        shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink
-    )
-    shortcut.QueryInterface(pythoncom.IID_IPersistFile).Load(str(path))
-    assert shortcut.GetPath(0)[0] == sys.executable
-    assert shortcut.GetIconLocation() == (sys.executable, 0)
+    pythoncom.CoInitialize()
+    try:
+        shortcut = pythoncom.CoCreateInstance(
+            shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink
+        )
+        shortcut.QueryInterface(pythoncom.IID_IPersistFile).Load(str(path))
+        assert Path(shortcut.GetPath(0)[0]).samefile(sys.executable)
+        icon, index = shortcut.GetIconLocation()
+        assert Path(icon).samefile(sys.executable)
+        assert index == 0
+    finally:
+        pythoncom.CoUninitialize()
 
 
 def test_frozen_shortcut_uses_redirected_windows_desktop(tmp_path, monkeypatch):

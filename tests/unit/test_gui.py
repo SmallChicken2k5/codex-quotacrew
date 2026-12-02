@@ -1352,7 +1352,7 @@ def test_settings_controls_fit_minimum_window_and_remain_reachable(app, locale, 
         assert scroll.horizontalScrollBar().maximum() == 0
         for control in (
             window.settings.monitoring,
-            window.settings.policy,
+            window.settings.interval,
             window.settings.background,
             window.settings.theme,
             window.settings.language,
@@ -1368,11 +1368,13 @@ def test_settings_controls_fit_minimum_window_and_remain_reachable(app, locale, 
         window.settings.tabs.setCurrentIndex(1)
         app.processEvents()
         scroll2 = window.settings.tabs.currentWidget()
+        assert scroll2.horizontalScrollBar().maximum() == 0
         for control in (
+            window.settings.policy,
+            window.settings.warmup_mode,
             window.settings.ide_continue,
             window.settings.ide_refresh,
             window.settings.auto_continue,
-            window.settings.interval,
         ):
             scroll2.ensureWidgetVisible(control.parentWidget())
             app.processEvents()
@@ -2359,7 +2361,13 @@ def test_activity_excludes_raw_details_and_recovers_after_error(window):
 
 
 def test_global_navigation_and_status_follow_monitor_state(window):
-    assert [window.nav.item(i).isHidden() for i in range(4)] == [False] * 4
+    assert all(not window.nav.item(i).isHidden() for i in (0, 2, 3))
+    for index, view in ((1, window.accounts_view), (9, window.antigravity)):
+        button, _ = window.sidebar_actions[index]
+        button.click()
+        assert window.stack.currentWidget() is view and button.isChecked()
+        button.click()
+        assert button.isChecked()
     window.dashboard.manage_requested.emit()
     assert window.stack.currentWidget() is window.accounts_view
     window.dashboard.work_requested.emit()
@@ -2368,6 +2376,29 @@ def test_global_navigation_and_status_follow_monitor_state(window):
     assert window.global_monitor.text() == "Start"
     window._monitoring_changed(True)
     assert window.global_monitor.text() == "Pause"
+
+
+def test_settings_tools_back_and_provider_links_keep_navigation_in_sync(window, monkeypatch):
+    from PySide6.QtWidgets import QPushButton
+
+    window.sidebar_actions[6][0].click()
+    assert window.stack.currentWidget() is window.settings
+    window.settings.diagnostics_requested.emit()
+    assert window.stack.currentWidget() is window.diagnostics
+    assert window.sidebar_actions[6][0].isChecked()
+    window.back_to_settings.click()
+    assert window.nav.currentRow() == 6 and window.stack.currentWidget() is window.settings
+
+    window.settings.tabs.setCurrentIndex(2)
+    antigravity_settings = window.settings.tabs.currentWidget()
+    buttons = {button.text(): button for button in antigravity_settings.findChildren(QPushButton)}
+    buttons["Manage Antigravity accounts"].click()
+    assert window.stack.currentWidget() is window.antigravity
+    window.sidebar_actions[6][0].click()
+    calls = []
+    monkeypatch.setattr(window.antigravity, "show_setup", lambda: calls.append("setup"))
+    buttons["Connect CLI"].click()
+    assert window.stack.currentWidget() is window.antigravity and calls == ["setup"]
 
 
 def test_account_table_headers_sort_each_column_and_plan_is_badged(window):

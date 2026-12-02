@@ -33,6 +33,30 @@ from codex_account_manager.gui.design import DARK, Palette, make_icon
 from codex_account_manager.gui.i18n import format_timestamp, language, tr
 from codex_account_manager.gui.locales import LOCALES
 
+_CODEX_PLAN_LABELS = {
+    "free": "Free",
+    "go": "Go",
+    "plus": "Plus",
+    "prolite": "Pro",
+    "pro": "Pro (More)",
+    "promax": "Pro (Max)",
+    "team": "Team",
+    "business": "Business",
+    "self_serve_business_prolite": "Business",
+    "self_serve_business_usage_based": "Business",
+    "enterprise": "Enterprise",
+    "ent26": "Enterprise",
+    "enterprise_cbp_automation": "Enterprise (Automation)",
+    "enterprise_cbp_usage_based": "Enterprise",
+    "hc": "Healthcare",
+    "edu": "Edu",
+    "education": "Edu",
+    "edu_plus": "Edu Plus",
+    "edu_pro": "Edu Pro",
+    "sci": "Academic Researchers",
+    "sci_plus": "Academic Researchers Plus",
+}
+
 
 def handle_window_activation(window: QWidget, event_type, message) -> bool:
     activation = getattr(window, "_activation_message", 0)
@@ -279,7 +303,9 @@ class AccountRow(QFrame):
         self._name.setAccessibleName(health.alias)
         self._name.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         name_row.addWidget(self._name)
-        plan_text = (health.plan_type or tr("Unknown plan")).capitalize()
+        plan_text = _CODEX_PLAN_LABELS.get(
+            (health.plan_type or "").strip().casefold(), tr("Unknown plan")
+        )
         plan_tip = plan_text
         until = health.subscription_until
         if (

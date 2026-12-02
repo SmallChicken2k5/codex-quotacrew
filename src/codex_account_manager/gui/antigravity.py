@@ -12,24 +12,28 @@ from pathlib import Path
 from time import monotonic
 
 from PySide6.QtCore import QProcess, QSignalBlocker, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from codex_account_manager.antigravity import (
+    ANTIGRAVITY_PLANS,
     STATUS_COMMAND,
     AntigravityProfile,
     AntigravityProfiles,
@@ -55,9 +59,10 @@ from codex_account_manager.antigravity_rotation import (
 )
 from codex_account_manager.core.windows_shell import launch_from_explorer
 from codex_account_manager.gui.async_runner import AsyncRunner
+from codex_account_manager.gui.design import make_icon
 from codex_account_manager.gui.i18n import format_timestamp, tr
 from codex_account_manager.gui.view_base import BaseView, page_panel, table_widget, view_header
-from codex_account_manager.gui.widgets import ComboBox, ToggleSwitch
+from codex_account_manager.gui.widgets import ComboBox, ToggleSwitch, label
 from codex_account_manager.platform import antigravity_app
 
 AUTH_GUIDE = "https://antigravity.google/docs/install/"
@@ -135,7 +140,14 @@ class ProfileDialog(QDialog):
         self.alias.setMaxLength(80)
         form.addRow(tr("Google account email"), self.email)
         form.addRow(tr("Display name (optional)"), self.alias)
+        self.plan = ComboBox()
+        self.plan.addItem(tr("Unknown plan"), "")
+        for code, title in ANTIGRAVITY_PLANS.items():
+            self.plan.addItem(title, code)
+        self.plan.setCurrentIndex(self.plan.findData(profile.plan or "") if profile else 0)
+        form.addRow(tr("Plan"), self.plan)
         layout.addLayout(form)
+        layout.addWidget(_text(tr("Choose the plan shown on your Google account.")))
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
@@ -180,12 +192,30 @@ class AntigravityView(BaseView):
             )
         )
 
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        sections = QVBoxLayout(content)
+        sections.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        sections.setContentsMargins(0, 0, 0, 0)
+        sections.setSpacing(12)
+        scroll.setWidget(content)
+        self._root.addWidget(scroll, 1)
+
         panel, body = page_panel()
-        self._root.addWidget(panel, 1)
+        body.setSpacing(10)
+        sections.addWidget(panel, 1)
         self.accounts = table_widget(
-            [tr("Account"), tr("Google account email"), tr("Sign-in"), tr("Last quota update")]
+            [
+                tr("Account"),
+                tr("Google account email"),
+                tr("Plan"),
+                tr("Sign-in"),
+                tr("Last quota update"),
+            ]
         )
-        self.accounts.fit_columns((110, 162, 94, 126), (1, 2, 1, 1))
+        self.accounts.fit_columns((90, 120, 130, 88, 113), (1, 2, 2, 1, 1))
         self.accounts.setMinimumHeight(114)
         self.accounts.verticalHeader().setDefaultSectionSize(36)
         self.accounts.empty.set_content(
@@ -199,11 +229,16 @@ class AntigravityView(BaseView):
         self.search.textChanged.connect(self._show_accounts)
         toolbar.addWidget(self.search, 1)
         open_app = QPushButton(tr("Open Antigravity"))
+        open_app.setToolTip(tr("Open or focus the Antigravity desktop app."))
         open_app.clicked.connect(lambda: self._open_client(self))
         toolbar.addWidget(open_app)
         setup = QPushButton(tr("Connect CLI"))
-        setup.clicked.connect(self._show_setup)
+        setup.clicked.connect(self.show_setup)
         toolbar.addWidget(setup)
+        self.capture = QPushButton(tr("Save current sign-in"))
+        self.capture.clicked.connect(self._capture_signin)
+        self.capture.setVisible(sys.platform == "win32")
+        toolbar.addWidget(self.capture)
         body.addLayout(toolbar)
         body.addWidget(self.accounts, 2)
 
@@ -216,7 +251,7 @@ class AntigravityView(BaseView):
         self.pin.clicked.connect(self._toggle_preferred)
         actions.addWidget(self.pin)
         actions.addStretch()
-        self.edit = QPushButton(tr("Rename"))
+        self.edit = QPushButton(tr("Edit account"))
         self.edit.clicked.connect(self._edit_selected)
         actions.addWidget(self.edit)
         self.remove = QPushButton(tr("Remove"))
@@ -228,6 +263,13 @@ class AntigravityView(BaseView):
         self.rotation_controls.setVisible(sys.platform == "win32")
         body.addWidget(self.rotation_controls)
 
+        self.feedback = _text("", "Accent")
+        self.feedback.hide()
+        body.addWidget(self.feedback)
+
+        quota_panel, quota_body = page_panel()
+        quota_body.setSpacing(10)
+        sections.addWidget(quota_panel, 2)
         self.quota_title = _text(tr("Model quotas"), "FieldTitle")
         quota_header = QHBoxLayout()
         headings = QVBoxLayout()
@@ -238,14 +280,14 @@ class AntigravityView(BaseView):
         headings.addWidget(self.quota_status)
         quota_header.addLayout(headings, 1)
         self.reload_quota = QPushButton(tr("Refresh quota"))
-        self.reload_quota.setToolTip(tr("Read fresh quota for the selected account."))
+        self.reload_quota.setObjectName("Primary")
         if sys.platform == "win32":
             self.reload_quota.clicked.connect(self._refresh_selected_quota)
         else:
             self.reload_quota.setText(tr("Refresh"))
             self.reload_quota.clicked.connect(self.refresh)
         quota_header.addWidget(self.reload_quota)
-        body.addLayout(quota_header)
+        quota_body.addLayout(quota_header)
         self.quotas = table_widget(
             [tr("Model group"), tr("Window"), tr("Quota left"), tr("Next reset")]
         )
@@ -257,10 +299,7 @@ class AntigravityView(BaseView):
         )
         self.quotas.setMinimumHeight(182)
         self.quotas.verticalHeader().setDefaultSectionSize(32)
-        body.addWidget(self.quotas, 3)
-        self.feedback = _text("")
-        self.feedback.hide()
-        body.addWidget(self.feedback)
+        quota_body.addWidget(self.quotas, 1)
 
         self.timer = QTimer(self)
         self.timer.setInterval(5000)
@@ -273,17 +312,12 @@ class AntigravityView(BaseView):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
         actions = QHBoxLayout()
-        self.capture = QPushButton(tr("Save current sign-in"))
-        self.capture.clicked.connect(self._capture_signin)
-        actions.addWidget(self.capture)
-        actions.addStretch()
         self.model_group = ComboBox()
         self.model_group.setAccessibleName(tr("Quota group"))
         self.model_group.addItem(tr("Gemini"), "gemini")
         self.model_group.addItem(tr("Claude / GPT"), "3p")
         actions.addWidget(self.model_group)
         self.check_switch = QPushButton(tr("Check quota and switch"))
-        self.check_switch.setObjectName("Primary")
         self.check_switch.clicked.connect(self._check_rotation)
         actions.addWidget(self.check_switch)
         self.auto_switch = ToggleSwitch(tr("Auto-switch"))
@@ -292,6 +326,7 @@ class AntigravityView(BaseView):
         auto_label.setBuddy(self.auto_switch)
         actions.addWidget(auto_label)
         actions.addWidget(self.auto_switch)
+        actions.addStretch()
         layout.addLayout(actions)
         layout.addWidget(
             _text(
@@ -515,12 +550,14 @@ class AntigravityView(BaseView):
         self._rotation_busy = True
         self.capture.setEnabled(False)
         self.check_switch.setEnabled(False)
+        self._enable_account_actions(self._select_profile())
         self.reload_quota.setEnabled(False)
 
         def finish(success: bool, message: str) -> None:
             self._rotation_busy = False
             self.capture.setEnabled(True)
             self.check_switch.setEnabled(True)
+            self._enable_account_actions(self._select_profile())
             self._enable_quota_refresh(self._select_profile())
             if not quiet:
                 self._rotation_message(message)
@@ -709,13 +746,36 @@ class AntigravityView(BaseView):
                     self.accounts,
                     row,
                     (
-                        "★ " + profile.alias if profile.preferred else profile.alias,
+                        profile.alias,
                         profile.email,
+                        "" if profile.plan else tr("Unknown plan"),
                         self._sign_in_status(profile),
                         self._observation(profile),
                     ),
                 )
                 item.setData(Qt.ItemDataRole.UserRole, profile.email)
+                if profile.preferred:
+                    color = self.palette().color(QPalette.ColorRole.Text).name()
+                    item.setIcon(make_icon("star-filled", color, 14))
+                    item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, tr("Preferred account"))
+                if profile.plan and (plan_item := self.accounts.item(row, 2)) is not None:
+                    title = ANTIGRAVITY_PLANS[profile.plan]
+                    plan_item.setToolTip(tr("Plan selected in QuotaCrew."))
+                    plan_item.setData(Qt.ItemDataRole.AccessibleTextRole, title)
+                    badge = label(title, "PlanBadge")
+                    badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    badge.setToolTip(title)
+                    badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                    host = QWidget()
+                    host.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                    badge_layout = QHBoxLayout(host)
+                    badge_layout.setContentsMargins(8, 0, 8, 0)
+                    badge.setFixedHeight(22)
+                    badge_layout.addWidget(badge, alignment=Qt.AlignmentFlag.AlignVCenter)
+                    badge_layout.addStretch()
+                    self.accounts.setCellWidget(row, 2, host)
+                else:
+                    self.accounts.removeCellWidget(row, 2)
                 if selected_email == profile.email:
                     index = row
             if accounts:
@@ -747,8 +807,7 @@ class AntigravityView(BaseView):
 
     def _show_selected(self) -> None:
         profile = self._select_profile()
-        for button in (self.switch, self.pin, self.edit, self.remove):
-            button.setEnabled(profile is not None)
+        self._enable_account_actions(profile)
         self.switch.setText(
             tr(
                 "Switch now"
@@ -756,7 +815,6 @@ class AntigravityView(BaseView):
                 else "Switch manually"
             )
         )
-        self.switch.setEnabled(profile is not None and not self._rotation_busy)
         self.pin.setText(
             tr("Clear preferred" if profile and profile.preferred else "Set preferred")
         )
@@ -770,15 +828,29 @@ class AntigravityView(BaseView):
         self._enable_quota_refresh(profile)
         self._show_quota_rows(buckets)
 
+    def _enable_account_actions(self, profile: AntigravityProfile | None) -> None:
+        for button in (self.switch, self.pin, self.edit, self.remove):
+            button.setEnabled(profile is not None and not self._rotation_busy)
+        self.add.setEnabled(not self._rotation_busy)
+
     def _enable_quota_refresh(self, profile: AntigravityProfile | None) -> None:
-        self.reload_quota.setEnabled(
-            sys.platform != "win32"
-            or (
-                not self._rotation_busy
-                and profile is not None
-                and (profile.has_signin or profile.email == self._active_email)
-            )
+        can_refresh = profile is not None and (
+            profile.has_signin or profile.email == self._active_email
         )
+        self.reload_quota.setEnabled(
+            sys.platform != "win32" or (not self._rotation_busy and can_refresh)
+        )
+        if sys.platform != "win32":
+            message = tr("Last recorded quota")
+        elif self._rotation_busy:
+            message = tr("Antigravity is busy. Try again in a moment.")
+        elif profile is None:
+            message = tr("Select an Antigravity account.")
+        elif not can_refresh:
+            message = tr("Save this account's sign-in to refresh its quota.")
+        else:
+            message = tr("Read fresh quota for the selected account.")
+        self.reload_quota.setToolTip(message)
 
     def _update_quota_status(self, profile: AntigravityProfile | None) -> None:
         if profile is None:
@@ -878,7 +950,10 @@ class AntigravityView(BaseView):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.runner.submit(
                 self.store.save(
-                    dialog.email.text(), dialog.alias.text(), existing=profile is not None
+                    dialog.email.text(),
+                    dialog.alias.text(),
+                    existing=profile is not None,
+                    plan=dialog.plan.currentData(),
                 ),
                 self._changed,
                 self._display_error,
@@ -999,7 +1074,7 @@ class AntigravityView(BaseView):
             return
         QDesktopServices.openUrl(QUrl(DOWNLOADS))
 
-    def _show_setup(self) -> None:
+    def show_setup(self) -> None:
         command = statusline_setup()
         dialog, root = self._dialog(
             tr("Connect Antigravity CLI"),
