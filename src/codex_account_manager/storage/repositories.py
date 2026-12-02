@@ -34,7 +34,7 @@ class ProfileRepository:
             cursor = await db.execute(
                 """
                 SELECT p.id, p.alias, p.codex_home, pa.account_id, p.created_at, pa.user_id,
-                       p.auto_switch_enabled
+                       p.auto_switch_enabled, pa.email
                 FROM profiles p
                 LEFT JOIN profile_accounts pa ON pa.profile_id = p.id
                 ORDER BY p.created_at
@@ -48,7 +48,7 @@ class ProfileRepository:
             cursor = await db.execute(
                 """
                 SELECT p.id, p.alias, p.codex_home, pa.account_id, p.created_at, pa.user_id,
-                       p.auto_switch_enabled
+                       p.auto_switch_enabled, pa.email
                 FROM profiles p
                 LEFT JOIN profile_accounts pa ON pa.profile_id = p.id
                 WHERE p.alias = ?
@@ -73,9 +73,15 @@ class ProfileRepository:
             )
             if profile.bound_account_id is not None:
                 await db.execute(
-                    "INSERT INTO profile_accounts (profile_id, account_id, bound_at, user_id) "
-                    "VALUES (?, ?, ?, ?)",
-                    (profile.id, profile.bound_account_id, _now_iso(), profile.bound_user_id),
+                    "INSERT INTO profile_accounts (profile_id, account_id, bound_at, user_id, email) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        profile.id,
+                        profile.bound_account_id,
+                        _now_iso(),
+                        profile.bound_user_id,
+                        profile.bound_email,
+                    ),
                 )
             await db.commit()
 
@@ -98,7 +104,12 @@ class ProfileRepository:
             await db.commit()
 
     async def bind_account(
-        self, profile_id: str, account_id: str, *, user_id: str | None = None
+        self,
+        profile_id: str,
+        account_id: str,
+        *,
+        user_id: str | None = None,
+        email: str | None = None,
     ) -> None:
         async with connect() as db:
             await db.execute("BEGIN IMMEDIATE")
@@ -114,13 +125,34 @@ class ProfileRepository:
                     )
             await db.execute(
                 """
-                INSERT INTO profile_accounts (profile_id, account_id, bound_at, user_id)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO profile_accounts (profile_id, account_id, bound_at, user_id, email)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(profile_id) DO UPDATE SET
                     account_id = excluded.account_id, bound_at = excluded.bound_at,
-                    user_id = excluded.user_id
+                    user_id = excluded.user_id,
+                    email = CASE
+                        WHEN profile_accounts.account_id = excluded.account_id
+                            AND profile_accounts.user_id = excluded.user_id
+                        THEN COALESCE(excluded.email, profile_accounts.email)
+                        ELSE excluded.email
+                    END
                 """,
-                (profile_id, account_id, _now_iso(), user_id),
+                (profile_id, account_id, _now_iso(), user_id, email),
+            )
+            await db.commit()
+
+    async def remember_email(self, profile: Profile, email: str) -> None:
+        async with connect() as db:
+            await db.execute(
+                "UPDATE profile_accounts SET email=? WHERE profile_id=? AND account_id=? "
+                "AND user_id=? AND email IS ?",
+                (
+                    email,
+                    profile.id,
+                    profile.bound_account_id,
+                    profile.bound_user_id,
+                    profile.bound_email,
+                ),
             )
             await db.commit()
 
@@ -134,6 +166,7 @@ class ProfileRepository:
             created_at=datetime.fromisoformat(row[4]),
             bound_user_id=row[5],
             auto_switch_enabled=bool(row[6]),
+            bound_email=row[7],
         )
 
     async def upgrade_legacy_identity(self, profile: Profile, identity: AccountIdentity) -> bool:

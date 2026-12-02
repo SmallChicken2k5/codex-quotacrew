@@ -101,6 +101,7 @@ def display_health(profile: Profile | ProfileHealth) -> ProfileHealth:
         is_active=False,
         quota_state=QuotaState.UNKNOWN,
         last_checked_at=None,
+        saved_email=profile.bound_email,
     )
 
 

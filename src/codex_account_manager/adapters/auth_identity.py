@@ -10,7 +10,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from codex_account_manager.adapters.account_identity import _identifier
-from codex_account_manager.domain.identity import AccountIdentity, IdentityState
+from codex_account_manager.domain.identity import AccountIdentity, IdentityState, display_email
 
 MAX_AUTH_BYTES = 262144
 
@@ -20,6 +20,7 @@ class AuthEvidence:
     identity: AccountIdentity = field(default_factory=AccountIdentity)
     login_owner: str | None = field(default=None, repr=False)
     revision: tuple[int, int, int, str] | None = field(default=None, repr=False)
+    email: str | None = field(default=None, repr=False)
 
 
 def _claims(value: object) -> dict:
@@ -32,10 +33,7 @@ def _claims(value: object) -> dict:
     claims = json.loads(payload)
     if not isinstance(claims, dict):
         raise ValueError
-    auth = claims.get("https://api.openai.com/auth", {})
-    if not isinstance(auth, dict):
-        raise ValueError
-    return auth
+    return claims
 
 
 def auth_evidence(data: bytes) -> AuthEvidence:
@@ -52,7 +50,8 @@ def auth_evidence(data: bytes) -> AuthEvidence:
         login_owner = tokens.get("login_owner_id")
         if not _identifier(workspace) or (login_owner is not None and not _identifier(login_owner)):
             return AuthEvidence()
-        claims = [_claims(tokens["id_token"])]
+        id_claims = _claims(tokens["id_token"])
+        claims = [id_claims]
         access = tokens.get("access_token")
         if not isinstance(access, str) or not access:
             return AuthEvidence()
@@ -61,7 +60,18 @@ def auth_evidence(data: bytes) -> AuthEvidence:
         users: set[str] = set()
         workspaces = {workspace}
         scoped_user = False
-        for claim in claims:
+        emails = set()
+        for payload in claims:
+            claim = payload.get("https://api.openai.com/auth", {})
+            if not isinstance(claim, dict):
+                return AuthEvidence()
+            contact = payload.get("https://api.openai.com/profile")
+            for value in (
+                payload.get("email"),
+                contact.get("email") if isinstance(contact, dict) else None,
+            ):
+                if email := display_email(value):
+                    emails.add(email)
             user_fields = [claim.get("chatgpt_user_id"), claim.get("user_id")]
             claimed_workspace = claim.get("chatgpt_account_id")
             if any(
@@ -83,6 +93,7 @@ def auth_evidence(data: bytes) -> AuthEvidence:
                 state=IdentityState.COMPLETE if user and scoped_user else IdentityState.PARTIAL,
             ),
             login_owner=login_owner,
+            email=next(iter(emails)) if len(emails) == 1 else None,
         )
     except (ValueError, TypeError, KeyError, RecursionError):
         return AuthEvidence()
@@ -108,6 +119,7 @@ def read_auth_evidence(home: str | Path) -> AuthEvidence:
             identity=evidence.identity,
             login_owner=evidence.login_owner,
             revision=(*revisions.pop(), sha256(data).hexdigest()),
+            email=evidence.email,
         )
     except OSError:
         return AuthEvidence()

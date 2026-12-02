@@ -336,6 +336,12 @@ async def _antigravity_continuations(db: aiosqlite.Connection) -> None:
     )
 
 
+async def _profile_email(db: aiosqlite.Connection) -> None:
+    columns = await (await db.execute("PRAGMA table_info(profile_accounts)")).fetchall()
+    if not any(column[1] == "email" for column in columns):
+        await db.execute("ALTER TABLE profile_accounts ADD COLUMN email TEXT")
+
+
 MIGRATIONS: list[Migration] = [
     Migration(1, "initial application schema", _initial_schema),
     Migration(2, "durable automatic continuation attempts", _create_continuation_attempts),
@@ -355,6 +361,7 @@ MIGRATIONS: list[Migration] = [
     Migration(
         14, "record Antigravity same-thread continuation attempts", _antigravity_continuations
     ),
+    Migration(15, "remember Codex account email for sign-in recovery", _profile_email),
 ]
 
 TARGET_VERSION = MIGRATIONS[-1].version

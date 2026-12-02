@@ -53,6 +53,7 @@ class AccountsView(BaseView):
         self.runner = runner
         self.accounts = accounts
         self._login_busy = False
+        self._sign_in_email: str | None = None
         self._busy = False
         self._loaded = False
         self._menu_buttons: list[QToolButton] = []
@@ -94,6 +95,7 @@ class AccountsView(BaseView):
         self.sort_order = self.controls.sort_order
         self.sort_order.setCurrentIndex(self.sort_order.findData(self._sort_mode))
         self.email_toggle = self.controls.email_toggle
+        self.email_toggle.toggled.connect(self._refresh_sign_in_email)
         self.summary = self.controls.summary
         self.controls.changed.connect(self._sort_changed)
         panel_layout.addWidget(self.controls)
@@ -105,6 +107,7 @@ class AccountsView(BaseView):
         self.table.set_sort(self._sort_mode)
         panel_layout.addWidget(self.table, 1)
         self.operation_status = label(tr("Loading saved accounts…"), "Accent")
+        self.operation_status.setTextFormat(Qt.TextFormat.PlainText)
         self.operation_status.setWordWrap(True)
         panel_layout.addWidget(self.operation_status)
 
@@ -211,9 +214,8 @@ class AccountsView(BaseView):
                 query in profile.alias.casefold()
                 or (
                     isinstance(profile, ProfileHealth)
-                    and profile.account_match is True
                     and not self.email_toggle.isChecked()
-                    and query in (profile.email or "").casefold()
+                    and query in (profile.display_email or "").casefold()
                 )
             )
             and (
@@ -331,26 +333,11 @@ class AccountsView(BaseView):
         elif dialog.clickedButton() == import_file:
             self._import()
 
-    def _account_name(self, action: str) -> str | None:
-        return prompt_text(
-            self,
-            tr("Add profile"),
-            tr("Account name"),
-            tr("Choose a name you will recognize, such as Personal or Work."),
-            maximum=64,
-            action=action,
-        )
-
     def _add(self) -> None:
         if self._login_busy:
             return
-        alias = self._account_name("Add account")
-        if alias:
-            self._login_busy = True
-            self._set_actions_enabled(False)
-            self.runner.submit(
-                self.accounts.create_profile(alias), self._created, self._login_failed
-            )
+        self._show_sign_in_progress()
+        self.runner.submit(self.accounts.add_profile(), self._login_done, self._add_failed)
 
     def _import(self) -> None:
         if self._login_busy:
@@ -360,15 +347,12 @@ class AccountsView(BaseView):
         )
         if not filename:
             return
-        alias = self._account_name("Import auth.json")
-        if not alias:
-            return
         self._login_busy = True
         self._set_actions_enabled(False)
         self.operation_status.setText(tr("Verifying the imported sign-in with Codex…"))
         self.operation_status.show()
         self.runner.submit(
-            self.accounts.import_profile(alias, Path(filename)),
+            self.accounts.import_profile(None, Path(filename)),
             self._login_done,
             self._import_failed,
         )
@@ -388,26 +372,50 @@ class AccountsView(BaseView):
         )
         QMessageBox.warning(self, tr("Could not import auth.json"), detail)
 
-    def _created(self, profile) -> None:
-        self._login_busy = False
-        self._login(profile.alias)
-
     def _login(self, alias: str) -> None:
         if not self._login_busy:
-            self._login_busy = True
-            self._set_actions_enabled(False)
-            self.operation_status.setText(
-                tr(
-                    "Complete sign-in in your browser. You can copy the sign-in link from the terminal and open it in another browser. Keep the terminal open until QuotaCrew confirms the account was added."
-                )
+            email = next(
+                (
+                    display_health(profile).display_email
+                    for profile in self._profiles
+                    if profile.alias == alias
+                ),
+                None,
             )
-            self.operation_status.show()
+            self._show_sign_in_progress(email)
             self.runner.submit(
                 self.accounts.login_profile(alias), self._login_done, self._login_failed
             )
 
+    def _show_sign_in_progress(self, email: str | None = None) -> None:
+        self._login_busy = True
+        self._sign_in_email = email
+        self._set_actions_enabled(False)
+        self._render_sign_in_progress()
+
+    def _refresh_sign_in_email(self) -> None:
+        if self._login_busy and self._sign_in_email:
+            self._render_sign_in_progress()
+
+    def _render_sign_in_progress(self) -> None:
+        instructions = tr(
+            "Complete sign-in in your browser. You can copy the sign-in link from the terminal and open it in another browser. Keep the terminal open until QuotaCrew confirms the account was added."
+        )
+        if self._sign_in_email and not self.email_toggle.isChecked():
+            instructions = (
+                tr("Sign in again with {email}.", email=self._sign_in_email) + "\n" + instructions
+            )
+        self.operation_status.setText(instructions)
+        self.operation_status.show()
+
+    def _add_failed(self, error: Exception) -> None:
+        self._login_failed(
+            error, retry="Sign-in could not be completed. Choose Add account to try again."
+        )
+
     def _login_done(self, result: str | Profile) -> None:
         self._login_busy = False
+        self._sign_in_email = None
         if isinstance(result, Profile):
             self._reveal_profile_id = result.id
             self.controls.clear_filters()
@@ -418,14 +426,18 @@ class AccountsView(BaseView):
         self._set_actions_enabled(True)
         self.refresh()
 
-    def _login_failed(self, error: Exception) -> None:
+    def _login_failed(
+        self,
+        error: Exception,
+        *,
+        retry: str = "Sign-in could not be completed. Open the account menu and try again.",
+    ) -> None:
         if isinstance(error, AccountAlreadyBoundError):
             self._already_bound(error)
             return
         self._login_busy = False
-        self.operation_status.setText(
-            tr("Sign-in could not be completed. Open the account menu and try again.")
-        )
+        self._sign_in_email = None
+        self.operation_status.setText(tr(retry))
         self.operation_status.show()
         self._set_actions_enabled(True)
         QMessageBox.warning(self, tr("Operation failed"), error_message(str(error)))
@@ -447,6 +459,7 @@ class AccountsView(BaseView):
 
     def _already_bound(self, error: AccountAlreadyBoundError) -> None:
         self._login_busy = False
+        self._sign_in_email = None
         self._set_actions_enabled(True)
         dialog = QMessageBox(self)
         dialog.setIcon(QMessageBox.Icon.Information)

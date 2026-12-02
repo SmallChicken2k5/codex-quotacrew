@@ -40,7 +40,12 @@ from codex_account_manager.core.errors import (
 from codex_account_manager.core.logging import get_logger
 from codex_account_manager.core.protection import CredentialProtectionError
 from codex_account_manager.core.redaction import redact_text
-from codex_account_manager.domain.identity import AccountIdentity, IdentityState, reconcile_identity
+from codex_account_manager.domain.identity import (
+    AccountIdentity,
+    IdentityState,
+    display_email,
+    reconcile_identity,
+)
 from codex_account_manager.domain.models import AccountSnapshot, ThreadInfo
 
 log = get_logger(__name__)
@@ -545,7 +550,7 @@ class CodexAppServer:
         return AccountSnapshot(
             account_id=account_id,
             account_type=account.get("type"),
-            email=_display_email(account.get("email")),
+            email=display_email(account.get("email")),
             plan_type=plan,
             subscription_until=period[0] if period else None,
             subscription_checked_at=period[1] if period else None,
@@ -1067,11 +1072,3 @@ def _requires_sign_in(error: Exception) -> bool:
 def _is_workspace_routing_unauthorized(error: Exception) -> bool:
     text = str(error).casefold()
     return "workspace routing" in text and "401" in text
-
-
-def _display_email(value: object) -> str | None:
-    if not isinstance(value, str) or len(value) > 320 or "@" not in value:
-        return None
-    if any(ord(char) < 32 or ord(char) == 127 for char in value):
-        return None
-    return value

@@ -6,6 +6,13 @@ from enum import StrEnum
 from hashlib import sha256
 
 
+def display_email(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 320 or not value.isprintable():
+        return None
+    local, sep, domain = value.rpartition("@")
+    return value if sep and local and domain and value == value.strip() else None
+
+
 class IdentityState(StrEnum):
     COMPLETE = "complete"
     PARTIAL = "partial"

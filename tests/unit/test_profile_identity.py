@@ -1,4 +1,6 @@
 import sqlite3
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -6,11 +8,101 @@ from codex_account_manager.accounts.service import AccountService
 from codex_account_manager.domain.identity import AccountIdentity, IdentityState
 from codex_account_manager.domain.models import Profile
 from codex_account_manager.storage.repositories import ProfileRepository
-from tests.fakes import FakeAppServer
+from tests.fakes import FakeAppServer, account_auth
 
 
 def owner(user="U1", workspace="W1"):
     return AccountIdentity(user_id=user, workspace_id=workspace, state=IdentityState.COMPLETE)
+
+
+async def test_new_browser_account_names_itself_after_codex_login(migrated_db, monkeypatch):
+    from codex_account_manager.codex import runtime
+
+    email = "person+work@example.test"
+    payload = account_auth("W1", "U1", email=email)
+    login = (
+        "import os; from pathlib import Path; "
+        f"(Path(os.environ['CODEX_HOME']) / 'auth.json').write_bytes({payload!r})"
+    )
+
+    def command(*args):
+        assert args == ("login",)
+        return [sys.executable, "-c", login]
+
+    class VerifiedServer(FakeAppServer):
+        async def read_account(self, **kwargs):
+            from dataclasses import replace
+
+            return replace(await super().read_account(**kwargs), email=email)
+
+    monkeypatch.setattr(runtime, "codex_command", command)
+    service = AccountService(
+        app_server_factory=lambda _: VerifiedServer(account_id="W1", identity=owner())
+    )
+    profile = await service.add_profile()
+    assert profile.alias == "person+work" and profile.bound_email == email
+    assert await service.list_profiles() == [profile]
+    assert service.credentials.read_profile(profile.codex_home) == payload
+    from codex_account_manager.core.errors import AccountAlreadyBoundError
+
+    with pytest.raises(AccountAlreadyBoundError):
+        await service.add_profile()
+    assert list(migrated_db.profiles_dir.iterdir()) == [Path(profile.codex_home)]
+
+
+async def test_import_auto_names_colliding_email_prefixes_and_keeps_email_when_disconnected(
+    migrated_db, tmp_path
+):
+    from dataclasses import replace
+
+    from codex_account_manager.core.errors import SignInRequiredError
+
+    email = "Person@example.test"
+    server = FakeAppServer(account_id="W1", identity=owner())
+
+    async def read_account(**kwargs):
+        return replace(await FakeAppServer.read_account(server, **kwargs), email=email)
+
+    server.read_account = read_account
+    service = AccountService(app_server_factory=lambda _: server)
+    await service.create_profile("person")
+    source = tmp_path / "auth.json"
+    source.write_bytes(account_auth("W1", "U1", email=email))
+    added = await service.import_profile(None, source)
+    assert added.alias == "Person (2)"
+    assert added.bound_email == email
+    assert source.read_bytes() == account_auth("W1", "U1", email=email)
+
+    async def rejected(**kwargs):
+        raise SignInRequiredError("Authentication expired")
+
+    server.read_account = rejected
+    service.credentials.profile_auth_path(added.codex_home).unlink()
+    restarted = AccountService(app_server_factory=lambda _: server)
+    health = await restarted.health(added.alias)
+    assert health.reauth_required and health.account_match is None
+    assert health.display_email == email
+
+
+@pytest.mark.parametrize("local_user, expected", [("U1", "legacy@example.test"), ("U2", None)])
+async def test_expired_legacy_account_recovers_email_only_from_matching_auth(
+    migrated_db, local_user, expected
+):
+    from codex_account_manager.core.errors import SignInRequiredError
+
+    class RejectedServer(FakeAppServer):
+        async def read_account(self, **kwargs):
+            raise SignInRequiredError("Authentication expired")
+
+    service = AccountService(app_server_factory=lambda _: RejectedServer())
+    profile = await service.create_profile("legacy")
+    await service.profiles.bind_account(profile.id, "W1", user_id="U1")
+    service.credentials.store_new_profile(
+        profile.codex_home, account_auth("W1", local_user, email="legacy@example.test")
+    )
+    health = await service.health("legacy")
+    assert health.reauth_required and health.email is None
+    assert health.display_email == expected
 
 
 async def test_team_binding_health_and_active_alias_use_user_and_workspace(migrated_db, qt_app):
@@ -152,7 +244,7 @@ async def test_upgrade_preserves_legacy_binding_delivery_and_settings(tmp_paths,
     assert await migrate() == TARGET_VERSION
     with sqlite3.connect(tmp_paths.db_path) as db:
         assert db.execute("SELECT * FROM profile_accounts").fetchall() == [
-            ("P1", "W1", "2026-01-02", None)
+            ("P1", "W1", "2026-01-02", None, None)
         ]
         assert db.execute("SELECT * FROM profiles").fetchall() == [
             ("P1", "legacy", "home", "2026-01-01", 1)
@@ -181,7 +273,7 @@ async def test_failed_identity_migration_preserves_original_table(tmp_paths, mon
     import codex_account_manager.storage.migrations as module
 
     await schema_nine(tmp_paths, monkeypatch)
-    original = module.MIGRATIONS[-1]
+    original = module.MIGRATIONS[9]
 
     async def fail_after_rebuild(db):
         await original.apply(db)
@@ -191,7 +283,7 @@ async def test_failed_identity_migration_preserves_original_table(tmp_paths, mon
         context.setattr(
             module,
             "MIGRATIONS",
-            [*module.MIGRATIONS[:-1], module.Migration(10, "test", fail_after_rebuild)],
+            [*module.MIGRATIONS[:9], module.Migration(10, "test", fail_after_rebuild)],
         )
         with pytest.raises(RuntimeError, match="simulated"):
             await module.migrate()

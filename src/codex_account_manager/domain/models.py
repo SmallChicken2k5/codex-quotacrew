@@ -33,6 +33,7 @@ class Profile(BaseModel):
     bound_user_id: str | None = Field(default=None, repr=False)
     created_at: datetime = Field(default_factory=_now)
     auto_switch_enabled: bool = True
+    bound_email: str | None = Field(default=None, repr=False)
 
     @property
     def identity(self) -> AccountIdentity:
@@ -106,12 +107,19 @@ class ProfileHealth:
     subscription_checked_at: datetime | None = None
     reset_credits: ResetCredits | None = None
     email: str | None = field(default=None, repr=False)
+    saved_email: str | None = field(default=None, repr=False)
     stale: bool = False
     reauth_required: bool = False
     primary_window_minutes: int | None = None
     secondary_window_minutes: int | None = None
     identity: AccountIdentity | None = None
     auto_switch_enabled: bool = True
+
+    @property
+    def display_email(self) -> str | None:
+        if self.account_match is True and self.email:
+            return self.email
+        return self.saved_email
 
 
 @dataclass(frozen=True)

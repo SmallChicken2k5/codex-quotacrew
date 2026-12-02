@@ -311,7 +311,7 @@ class AccountRow(QFrame):
         name_row.addWidget(self._plan)
         name_row.addStretch()
         identity.addLayout(name_row)
-        self._email = health.email if health.account_match is True else None
+        self._email = health.display_email
         if self._email:
             self._email_button = QPushButton(tr("Show email address"))
             self._email_button.setObjectName("InlineAction")
@@ -320,7 +320,7 @@ class AccountRow(QFrame):
             self._email_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             self._email_button.setToolTip(tr("Email stays hidden until you choose to show it."))
             self._email_button.toggled.connect(
-                lambda visible: self._show_email(health.email or "", visible)
+                lambda visible: self._show_email(self._email or "", visible)
             )
             identity.addWidget(self._email_button)
         self._candidate = Pill("", "primary")

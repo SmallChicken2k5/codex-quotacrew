@@ -16,10 +16,12 @@ def account_identity(workspace="acc-1", user="test-user"):
     return AccountIdentity(user_id=user, workspace_id=workspace, state=IdentityState.COMPLETE)
 
 
-def account_auth(workspace="acc-1", user="test-user", generation=1):
+def account_auth(workspace="acc-1", user="test-user", generation=1, *, email=None):
     claims = {
         "https://api.openai.com/auth": {"chatgpt_user_id": user, "chatgpt_account_id": workspace}
     }
+    if email:
+        claims["email"] = email
     payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
     token = f"header.{payload}.signature"
     return json.dumps(

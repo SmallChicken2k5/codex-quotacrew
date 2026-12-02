@@ -44,7 +44,7 @@ from codex_account_manager.core.operation_lock import OperationLock
 from codex_account_manager.core.paths import paths
 from codex_account_manager.core.protection import CredentialProtectionError
 from codex_account_manager.core.redaction import redact_text
-from codex_account_manager.domain.identity import AccountIdentity
+from codex_account_manager.domain.identity import AccountIdentity, display_email
 from codex_account_manager.domain.models import AccountSnapshot, Profile, ProfileHealth
 from codex_account_manager.domain.states import QuotaState
 from codex_account_manager.storage.repositories import ProfileRepository, SettingsRepository
@@ -138,56 +138,88 @@ class AccountService:
             shutil.rmtree(codex_home, ignore_errors=True)
             raise
 
-    async def import_profile(self, alias: str, source: Path) -> Profile:
+    async def import_profile(self, alias: str | None, source: Path) -> Profile:
         """Verify a Codex sign-in file and save it as a new, bound profile."""
-        alias = _validate_alias(alias)
+        if alias is not None:
+            alias = _validate_alias(alias)
         data = await asyncio.to_thread(_read_import_auth, source)
-        evidence = auth_evidence(data).identity
-        if not evidence.workspace_id:
+        evidence = auth_evidence(data)
+        if not evidence.identity.workspace_id:
             raise ValueError("Choose an auth.json from a ChatGPT sign-in in Codex.")
 
         with OperationLock(paths.data_dir / "account-operation.lock"):
-            if await self.profiles.get_by_alias(alias):
+            if alias is not None and await self.profiles.get_by_alias(alias):
                 raise ValueError(_DUPLICATE_ALIAS)
-            profile = self._prepare_profile(alias)
-            saved = False
-
-            async def save(bound: Profile) -> None:
-                nonlocal saved
-                await self.profiles.create(bound)
-                saved = True
-
+            profile = self._prepare_profile(alias or "Codex")
             try:
                 self.credentials.store_new_profile(profile.codex_home, data)
                 # A refresh could rotate a token still in use by the source installation.
-                account_id, identity = await self._verified_account(
+                account_id, identity, email = await self._verified_account(
                     profile.codex_home, allow_refresh=False
                 )
-                if account_id != evidence.workspace_id or (
-                    evidence.user_id and identity.user_id != evidence.user_id
+                if account_id != evidence.identity.workspace_id or (
+                    evidence.identity.user_id and identity.user_id != evidence.identity.user_id
                 ):
                     raise AccountMismatchError(
                         "The imported sign-in does not match the account verified by Codex."
                     )
-                bound = profile.model_copy(
-                    update={"bound_account_id": account_id, "bound_user_id": identity.user_id}
-                )
-                try:
-                    # Let SQLite finish before deciding whether to remove the credential directory.
-                    await finish_cleanup(save(bound))
-                except asyncio.CancelledError:
-                    # Shutdown can also cancel the save task itself after SQLite has committed.
-                    if not saved:
-                        saved = any(item.id == profile.id for item in await self.profiles.list())
-                    raise
-                except sqlite3.IntegrityError as exc:
-                    if await self.profiles.get_by_alias(alias):
-                        raise ValueError(_DUPLICATE_ALIAS) from exc
-                    raise await self._account_binding_conflict(profile.id, identity) from exc
-                return bound
-            finally:
-                if not saved:
-                    shutil.rmtree(profile.codex_home)
+                return await self._save_new_account(profile, alias, account_id, identity, email)
+            except BaseException:
+                await self._discard_unsaved_profile(profile)
+                raise
+
+    async def add_profile(self) -> Profile:
+        """Sign in through Codex before assigning a name and saving the profile."""
+        with OperationLock(paths.data_dir / "account-operation.lock"):
+            profile = self._prepare_profile("Codex")
+            try:
+                await self._sign_in(profile)
+                account_id, identity, email = await self._verified_account(profile.codex_home)
+                return await self._save_new_account(profile, None, account_id, identity, email)
+            except BaseException:
+                await self._discard_unsaved_profile(profile)
+                raise
+
+    async def _discard_unsaved_profile(self, profile: Profile) -> None:
+        if not any(item.id == profile.id for item in await self.profiles.list()):
+            shutil.rmtree(profile.codex_home)
+
+    async def _save_new_account(
+        self,
+        profile: Profile,
+        alias: str | None,
+        account_id: str,
+        identity: AccountIdentity,
+        email: str | None,
+    ) -> Profile:
+        existing = await self.profiles.list()
+        if email is None:
+            email = self._profile_email_hint(profile.codex_home, identity)
+        name = alias or _email_alias(email, {item.alias.casefold() for item in existing})
+        bound = profile.model_copy(
+            update={
+                "alias": name,
+                "bound_account_id": account_id,
+                "bound_user_id": identity.user_id,
+                "bound_email": email,
+            }
+        )
+        try:
+            await finish_cleanup(self.profiles.create(bound))
+        except sqlite3.IntegrityError as exc:
+            if await self.profiles.get_by_alias(name):
+                raise ValueError(_DUPLICATE_ALIAS) from exc
+            raise await self._account_binding_conflict(profile.id, identity) from exc
+        return bound
+
+    def _profile_email_hint(self, codex_home: str, identity: AccountIdentity) -> str | None:
+        if not identity.owner_key:
+            return None
+        try:
+            evidence = auth_evidence(self.credentials.read_profile(codex_home))
+        except (OSError, OperationBusyError, CredentialProtectionError):
+            return None
+        return evidence.email if identity.matches(evidence.identity) else None
 
     async def rename_profile(self, alias: str, new_alias: str) -> None:
         profile = await self._require(alias)
@@ -219,40 +251,43 @@ class AccountService:
             await self.profiles.delete(profile.id)
 
     async def login_profile(self, alias: str) -> str:
+        profile = await self._require(alias)
+        with OperationLock(paths.data_dir / "account-operation.lock"):
+            await self._sign_in(profile)
+            return await self._bind_current_account(alias)
+
+    async def _sign_in(self, profile: Profile) -> None:
         import subprocess
         import sys
 
         from codex_account_manager.codex.runtime import codex_command, profile_environment
 
-        profile = await self._require(alias)
         creationflags = 0
         if sys.platform == "win32":
             creationflags = subprocess.CREATE_NEW_CONSOLE
-        with OperationLock(paths.data_dir / "account-operation.lock"):
-            with self.credentials.profile_session(profile.codex_home, signing_in=True):
-                process = await asyncio.create_subprocess_exec(
-                    *codex_command("login"),
-                    env=profile_environment(profile.codex_home),
-                    creationflags=creationflags,
-                )
-                lifetime = ChildProcessLifetime()
-                try:
-                    lifetime.attach(process.pid)
-                    code = await asyncio.wait_for(process.wait(), timeout=600)
-                except TimeoutError:
-                    raise ValueError(
-                        "Codex sign-in timed out after 10 minutes. Try signing in again."
-                    ) from None
-                finally:
-                    await finish_cleanup(stop_owned_process(process, lifetime))
-                if (Path(profile.codex_home) / "auth.json").exists():
-                    restrict_access(Path(profile.codex_home) / "auth.json")
-            if code != 0:
-                log.warning("Codex sign-in exited with code %s", code)
+        with self.credentials.profile_session(profile.codex_home, signing_in=True):
+            process = await asyncio.create_subprocess_exec(
+                *codex_command("login"),
+                env=profile_environment(profile.codex_home),
+                creationflags=creationflags,
+            )
+            lifetime = ChildProcessLifetime()
+            try:
+                lifetime.attach(process.pid)
+                code = await asyncio.wait_for(process.wait(), timeout=600)
+            except TimeoutError:
                 raise ValueError(
-                    "Codex sign-in failed. Check Codex in Settings > System check, then try again."
-                )
-            return await self._bind_current_account(alias)
+                    "Codex sign-in timed out after 10 minutes. Try signing in again."
+                ) from None
+            finally:
+                await finish_cleanup(stop_owned_process(process, lifetime))
+            if (Path(profile.codex_home) / "auth.json").exists():
+                restrict_access(Path(profile.codex_home) / "auth.json")
+        if code != 0:
+            log.warning("Codex sign-in exited with code %s", code)
+            raise ValueError(
+                "Codex sign-in failed. Check Codex in Settings > System check, then try again."
+            )
 
     async def bind_current_account(self, alias: str) -> str:
         with OperationLock(paths.data_dir / "account-operation.lock"):
@@ -260,9 +295,12 @@ class AccountService:
 
     async def _bind_current_account(self, alias: str) -> str:
         profile = await self._require(alias)
-        account_id, identity = await self._verified_account(profile.codex_home)
+        account_id, identity, email = await self._verified_account(profile.codex_home)
+        email = email or self._profile_email_hint(profile.codex_home, identity)
         try:
-            await self.profiles.bind_account(profile.id, account_id, user_id=identity.user_id)
+            await self.profiles.bind_account(
+                profile.id, account_id, user_id=identity.user_id, email=email
+            )
         except sqlite3.IntegrityError as exc:
             raise await self._account_binding_conflict(profile.id, identity) from exc
         return account_id
@@ -277,7 +315,7 @@ class AccountService:
 
     async def _verified_account(
         self, codex_home: str, *, allow_refresh: bool = True
-    ) -> tuple[str, AccountIdentity]:
+    ) -> tuple[str, AccountIdentity, str | None]:
         snapshot = await self.read_snapshot(codex_home, allow_refresh=allow_refresh)
         identity = snapshot.identity
         if (
@@ -289,7 +327,7 @@ class AccountService:
             raise AccountMismatchError(
                 "The user and workspace could not be verified. Check Codex or sign in again."
             )
-        return snapshot.account_id, identity
+        return snapshot.account_id, identity, display_email(snapshot.email)
 
     async def read_snapshot(
         self, codex_home: str | Path, *, allow_refresh: bool = True, force_refresh: bool = False
@@ -459,6 +497,9 @@ class AccountService:
                 if not profile.identity.owner_key
                 else profile.identity.matches(snapshot.identity)
             )
+            email = display_email(snapshot.email) if match is True else None
+            if email and email != profile.bound_email:
+                await self.profiles.remember_email(profile, email)
             health = ProfileHealth(
                 alias=profile.alias,
                 profile_id=profile.id,
@@ -466,7 +507,8 @@ class AccountService:
                 plan_type=snapshot.plan_type if match is True else None,
                 subscription_until=snapshot.subscription_until if match is True else None,
                 subscription_checked_at=snapshot.subscription_checked_at if match is True else None,
-                email=snapshot.email if match is True else None,
+                email=email,
+                saved_email=profile.bound_email,
                 reset_credits=snapshot.reset_credits if match is True else None,
                 primary_used_percent=snapshot.primary_used_percent if match is True else None,
                 secondary_used_percent=snapshot.secondary_used_percent if match is True else None,
@@ -539,6 +581,11 @@ class AccountService:
                 error=redact_text(str(error)),
             )
         self._last_health.pop(profile.id, None)
+        saved_email = profile.bound_email
+        if not saved_email and previous is not None:
+            saved_email = previous.display_email
+        if not saved_email and auth_present:
+            saved_email = self._profile_email_hint(profile.codex_home, profile.identity)
         return ProfileHealth(
             alias=profile.alias,
             profile_id=profile.id,
@@ -556,6 +603,7 @@ class AccountService:
             last_checked_at=None,
             error=redact_text(str(error)),
             reauth_required=reauth,
+            saved_email=saved_email,
         )
 
     async def active_owner_key(self) -> str | None:
@@ -600,3 +648,14 @@ def _validate_alias(alias: str) -> str:
     if not alias or len(alias) > 64 or any(ord(char) < 32 or ord(char) == 127 for char in alias):
         raise ValueError("Use a profile name of 1–64 characters without control characters.")
     return alias
+
+
+def _email_alias(email: str | None, taken: set[str]) -> str:
+    base = (email.rsplit("@", 1)[0].strip() if email else "") or "Codex"
+    name = base[:64].rstrip()
+    for index in range(2, len(taken) + 2):
+        if name.casefold() not in taken:
+            break
+        suffix = f" ({index})"
+        name = base[: 64 - len(suffix)].rstrip() + suffix
+    return name

@@ -255,8 +255,7 @@ class DashboardView(BaseView):
                 query in item.alias.casefold()
                 or (
                     not self.email_toggle.isChecked()
-                    and item.account_match is True
-                    and query in (item.email or "").casefold()
+                    and query in (item.display_email or "").casefold()
                 )
             )
             and (
@@ -276,9 +275,7 @@ class DashboardView(BaseView):
                 tr("No matching profiles") if self._health else tr("Bring your first account"),
                 tr("Try another name or account filter.")
                 if self._health
-                else tr(
-                    "Start with a name you recognize. Sign in securely through Codex; your account is linked automatically."
-                ),
+                else tr("Sign in through Codex. The account name comes from your email address."),
                 tr("Add a profile") if not self._health else None,
                 self.manage_requested.emit if not self._health else None,
             )

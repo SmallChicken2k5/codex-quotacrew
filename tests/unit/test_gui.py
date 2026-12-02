@@ -437,8 +437,6 @@ def test_turkish_account_status_preserves_dotted_and_dotless_letters(window):
 
 
 def test_account_creation_starts_login_and_blocks_duplicate_adds(window, monkeypatch):
-    from types import SimpleNamespace
-
     from codex_account_manager.gui import accounts as module
 
     submissions = []
@@ -447,16 +445,16 @@ def test_account_creation_starts_login_and_blocks_duplicate_adds(window, monkeyp
         submissions.append((coro.cr_code.co_name, on_result, on_error))
         coro.close()
 
-    monkeypatch.setattr(module, "prompt_text", lambda *_args, **_kwargs: "New account")
+    monkeypatch.setattr(
+        module, "prompt_text", lambda *_args, **_kwargs: pytest.fail("Asked for a name")
+    )
     monkeypatch.setattr(window.runner, "submit", submit)
     view = window.accounts_view
     view._add()
-    assert submissions[0][0] == "create_profile"
+    assert submissions[0][0] == "add_profile"
     assert not view.add_button.isEnabled()
     view._add()
     assert len(submissions) == 1
-    submissions[0][1](SimpleNamespace(alias="New account"))
-    assert submissions[1][0] == "login_profile"
     assert view._login_busy and not view.add_button.isEnabled()
 
 
@@ -478,7 +476,13 @@ def test_add_account_can_import_auth_file(window, qt_app, monkeypatch, tmp_path,
     submitted = []
 
     def submit(coro, *_args):
-        submitted.append((coro.cr_code.co_name, coro.cr_frame.f_locals["source"]))
+        submitted.append(
+            (
+                coro.cr_code.co_name,
+                coro.cr_frame.f_locals["alias"],
+                coro.cr_frame.f_locals["source"],
+            )
+        )
         coro.close()
 
     def select_import():
@@ -491,13 +495,15 @@ def test_add_account_can_import_auth_file(window, qt_app, monkeypatch, tmp_path,
             dialog.reject()
 
     monkeypatch.setattr(module.QFileDialog, "getOpenFileName", open_file)
-    monkeypatch.setattr(module, "prompt_text", lambda *_args, **_kwargs: "Imported")
+    monkeypatch.setattr(
+        module, "prompt_text", lambda *_args, **_kwargs: pytest.fail("Asked for a name")
+    )
     monkeypatch.setattr(window.runner, "submit", submit)
     QTimer.singleShot(0, select_import)
     view.add_button.click()
 
     assert selections == ["Import auth.json"]
-    assert submitted == ([] if cancel_file else [("import_profile", source)])
+    assert submitted == ([] if cancel_file else [("import_profile", None, source)])
     assert view.add_button.isEnabled() is cancel_file
 
 
@@ -1593,6 +1599,40 @@ def test_global_email_privacy_survives_refresh_and_hides_unverified_addresses(wi
     assert view._account_rows[health.alias]._email_button.toolTip() == health.email
     view._render([replace(health, account_match=False)])
     assert not hasattr(view._account_rows[health.alias], "_email_button")
+
+
+def test_expired_account_shows_saved_email_in_both_views_and_sign_in_prompt(window, monkeypatch):
+    from dataclasses import replace
+
+    email = "person+work@example.test"
+    health = replace(
+        sample_profiles()[0],
+        account_match=None,
+        email=None,
+        saved_email=email,
+        reauth_required=True,
+    )
+    dashboard = window.dashboard
+    accounts = window.accounts_view
+    dashboard._render([health])
+    accounts._render([health])
+    dashboard.search.setText(email)
+    accounts.search.setText(email)
+    assert dashboard._account_rows[health.alias]._email_button.text() == email
+    assert accounts.table.rows[health.alias]._email_button.text() == email
+    monkeypatch.setattr(window.runner, "submit", lambda coro, *_args: coro.close())
+    accounts._login(health.alias)
+    assert email in accounts.operation_status.text()
+    accounts.email_toggle.setChecked(True)
+    assert email not in accounts.operation_status.text()
+    accounts.email_toggle.setChecked(False)
+    assert email in accounts.operation_status.text()
+    accounts._login_busy = False
+    accounts.email_toggle.setChecked(True)
+    accounts.search.clear()
+    accounts._login(health.alias)
+    assert email not in accounts.operation_status.text()
+    assert email not in accounts.table.rows[health.alias]._email_button.text()
 
 
 def test_stale_card_keeps_usage_but_cannot_switch(window):
