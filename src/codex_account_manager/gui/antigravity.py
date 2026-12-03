@@ -177,7 +177,7 @@ class AntigravityView(BaseView):
         self._active_email: str | None = None
         self._backup_due: dict[str, float] = {}
         self._quota_errors: dict[str, str] = {}
-        self._quota_feedback_email: str | None = None
+        self._quota_feedback: tuple[str, str] | None = None
         self._shown_accounts: tuple[tuple, ...] | None = None
         self._hook_executable = _cx_executable() if sys.platform == "win32" else None
         self._shown_quotas: tuple[tuple[QuotaBucket, str], ...] = ()
@@ -291,6 +291,7 @@ class AntigravityView(BaseView):
         quota_header.addWidget(self.reload_quota)
         quota_body.addLayout(quota_header)
         self.quota_feedback = _text("", "Accent")
+        self.quota_feedback.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.quota_feedback.hide()
         quota_body.addWidget(self.quota_feedback)
         self.quotas = table_widget(
@@ -500,13 +501,25 @@ class AntigravityView(BaseView):
             self._quota_errors.pop(email, None)
         else:
             self._quota_errors[email] = message
+            if self._quota_feedback is not None and self._quota_feedback[0] == email:
+                self._quota_feedback = None
         self._update_quota_status(self._select_profile())
 
     def _quota_message(self, email: str, message: str) -> None:
-        self._quota_feedback_email = email
-        self.quota_feedback.setText(message)
-        profile = self._select_profile()
-        self.quota_feedback.setVisible(profile is not None and profile.email == email)
+        self._quota_feedback = (email, message)
+        self._show_quota_feedback(self._select_profile(), prefer_message=True)
+
+    def _show_quota_feedback(
+        self, profile: AntigravityProfile | None, *, prefer_message: bool = False
+    ) -> None:
+        text = ""
+        if profile is not None:
+            error = self._quota_errors.get(profile.email, "")
+            manual = self._quota_feedback
+            message = manual[1] if manual is not None and manual[0] == profile.email else ""
+            text = (message or error) if prefer_message else (error or message)
+        self.quota_feedback.setText(text)
+        self.quota_feedback.setVisible(bool(text))
 
     def _try_auto_switch(self, email: str, group: str) -> None:
         if (
@@ -884,9 +897,6 @@ class AntigravityView(BaseView):
             else tr("Model quotas")
         )
         self._update_quota_status(profile)
-        self.quota_feedback.setVisible(
-            profile is not None and profile.email == self._quota_feedback_email
-        )
         self._enable_quota_refresh(profile)
         self._show_quota_rows(buckets)
 
@@ -923,6 +933,7 @@ class AntigravityView(BaseView):
         self.reload_quota.setToolTip(message)
 
     def _update_quota_status(self, profile: AntigravityProfile | None) -> None:
+        self._show_quota_feedback(profile)
         if profile is None:
             self.quota_status.hide()
             return

@@ -234,7 +234,7 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
     from PySide6.QtWidgets import QLineEdit, QMessageBox, QPushButton
     from scripts.render_preview import PreviewRunner
 
-    from codex_account_manager.antigravity_rotation import QuotaRefresh, Rotation
+    from codex_account_manager.antigravity_rotation import QuotaRefresh, Rotation, RotationError
     from codex_account_manager.gui import antigravity as ui
 
     class CapturingRunner(PreviewRunner):
@@ -242,12 +242,19 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
 
         def submit(self, coro, on_result=None, on_error=None):
             assert self.pending is None
-            self.pending = (coro, on_result)
+            self.pending = (coro, on_result, on_error)
 
         async def finish(self):
-            coro, callback = self.pending
+            coro, callback, on_error = self.pending
             self.pending = None
-            callback(await coro)
+            try:
+                result = await coro
+            except Exception as error:
+                if on_error is None:
+                    raise
+                on_error(error)
+            else:
+                callback(result)
 
     runner = CapturingRunner()
     view = ui.AntigravityView(runner)
@@ -257,6 +264,7 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
     switched = []
     refreshed = []
     refreshed_backups = []
+    backup_error = ""
     executable = Path("agy.exe")
 
     async def capture():
@@ -278,6 +286,8 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
 
     async def refresh_saved_quota(path, email):
         refreshed_backups.append((path, email))
+        if backup_error:
+            raise RotationError(backup_error)
         assert record_statusline(status(email, 0.37))
 
     monkeypatch.setattr(ui, "capture_signin", capture)
@@ -377,6 +387,26 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
         await runner.finish()
         await runner.finish()
         assert refreshed_backups == [(executable, "b@example.test")] * 2
+
+        backup_error = "Sign in again to refresh quota for this saved Antigravity account."
+        view._backup_due.clear()
+        view.backup_quota_timer.timeout.emit()
+        await runner.finish()
+        await runner.finish()
+        assert view.quota_status.text().startswith("Last refresh failed")
+        assert view.quota_feedback.text() == backup_error and not view.quota_feedback.isHidden()
+        view.accounts.selectRow(1 - backup_row)
+        assert view.quota_feedback.isHidden()
+        view.accounts.selectRow(backup_row)
+        assert view.quota_feedback.text() == backup_error and not view.quota_feedback.isHidden()
+        backup_error = ""
+        view._backup_due.clear()
+        view.backup_quota_timer.timeout.emit()
+        await runner.finish()
+        await runner.finish()
+        assert view.quota_feedback.isHidden()
+        assert "Auto-refresh every 5 min" in view.quota_status.text()
+
         view._loaded([replace(profile, has_signin=True) for profile in await view.store.list()])
         view.auto_switch.click()
         assert view.quota_timer.isActive()
