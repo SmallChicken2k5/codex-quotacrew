@@ -22,6 +22,7 @@ def verify_antigravity_callback(cli: Path, database: Path) -> None:
         "product": "antigravity",
         "email": email,
         "quota": {"gemini-weekly": {"remaining_fraction": 0.5}},
+        "plan_tier": "Pro",
     }
     shell = Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
     result = subprocess.run(
@@ -35,14 +36,16 @@ def verify_antigravity_callback(cli: Path, database: Path) -> None:
     )
     with sqlite3.connect(database) as db:
         saved = db.execute(
-            "SELECT quota FROM antigravity_profiles WHERE email = ?", (email,)
+            "SELECT quota, detected_plan FROM antigravity_profiles WHERE email = ?", (email,)
         ).fetchone()
     db.close()
     if result.stdout.strip() != "QuotaCrew: quota synced" or not saved or not saved[0]:
         raise RuntimeError("Installed Antigravity status-line callback did not save quota.")
     if json.loads(saved[0])["gemini-weekly"]["remaining_fraction"] != 0.5:
         raise RuntimeError("Installed Antigravity callback saved an unexpected quota value.")
-    print("Installed CLI accepted an Antigravity quota snapshot through Windows cmd.exe.")
+    if saved[1] != "pro":
+        raise RuntimeError("Installed Antigravity callback did not save the reported plan.")
+    print("Installed CLI accepted Antigravity quota and plan through Windows cmd.exe.")
 
 
 def main() -> None:

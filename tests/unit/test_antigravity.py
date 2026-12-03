@@ -97,7 +97,10 @@ async def test_reported_plan_respects_account_identity_manual_plan_and_quota_tim
     assert record_statusline(payload)
     original = next(p for p in await store.list() if p.email == "a@example.test")
     assert record_statusline({**payload, "plan_tier": "Pro"})
-    assert record_statusline({**payload, "quota": {}, "plan_tier": "Google AI Ultra 20×"})
+    output = StringIO()
+    plan_only = {**payload, "quota": {}, "plan_tier": "Google AI Ultra 20×"}
+    statusline_command(BytesIO(json.dumps(plan_only).encode()), output)
+    assert output.getvalue() == "QuotaCrew: plan synced\n"
     assert not record_statusline({**payload, "email": "unknown@example.test", "plan_tier": "Plus"})
     assert record_statusline({**payload, "plan_tier": "unrecognized private value"})
     accounts = {p.email: p for p in await store.list()}
@@ -115,7 +118,7 @@ async def test_reported_plan_respects_account_identity_manual_plan_and_quota_tim
 def test_bad_callback_payload_is_ignored(raw):
     output = StringIO()
     statusline_command(BytesIO(raw), output)
-    assert output.getvalue() == "QuotaCrew: waiting for a saved account and quota or plan\n"
+    assert output.getvalue() == "QuotaCrew: waiting for a saved account and quota\n"
 
 
 async def test_cli_process_saves_snapshot_through_stdin(migrated_db):
@@ -157,7 +160,7 @@ async def test_cli_process_saves_snapshot_through_stdin(migrated_db):
         timeout=8,
         check=True,
     )
-    assert result.stdout.strip() == "QuotaCrew: account synced"
+    assert result.stdout.strip() == "QuotaCrew: quota synced"
     with closing(sqlite3.connect(data / "accounts.db")) as db:
         assert db.execute("SELECT detected_plan FROM antigravity_profiles").fetchone() == ("pro",)
         assert (

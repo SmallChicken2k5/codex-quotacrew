@@ -272,13 +272,17 @@ def record_statusline(
 
 
 def statusline_command(stdin: BinaryIO, stdout: TextIO) -> None:
+    message = "QuotaCrew: waiting for a saved account and quota"
     try:
         raw = stdin.read(MAX_STATUS_BYTES + 1)
-        saved = len(raw) <= MAX_STATUS_BYTES and record_statusline(json.loads(raw))
+        if len(raw) <= MAX_STATUS_BYTES:
+            payload = json.loads(raw)
+            if isinstance(payload, dict) and record_statusline(payload):
+                message = (
+                    "QuotaCrew: quota synced"
+                    if parse_buckets(payload.get("quota"))
+                    else "QuotaCrew: plan synced"
+                )
     except (ValueError, RecursionError, OSError, sqlite3.Error):
-        saved = False
-    stdout.write(
-        "QuotaCrew: account synced\n"
-        if saved
-        else "QuotaCrew: waiting for a saved account and quota or plan\n"
-    )
+        pass
+    stdout.write(message + "\n")
