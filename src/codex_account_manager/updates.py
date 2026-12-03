@@ -14,14 +14,14 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from codex_account_manager import __version__
 from codex_account_manager.core.files import restrict_access
-from codex_account_manager.core.operation_lock import OperationLock
+from codex_account_manager.core.operation_lock import ANTIGRAVITY_ROTATION_LOCK, OperationLock
 from codex_account_manager.core.paths import paths
 from codex_account_manager.core.windows_shell import launch_from_explorer
 from codex_account_manager.platform import package
@@ -239,7 +239,7 @@ async def download(release: Release) -> Path:
         cancelled.set()
 
 
-def begin_install(release: Release, installer: Path) -> OperationLock:
+def begin_install(release: Release, installer: Path) -> ExitStack:
     _require_direct_distribution()
     directory = installed_directory()
     if directory is None:
@@ -252,9 +252,9 @@ def begin_install(release: Release, installer: Path) -> OperationLock:
     with installer.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != release.sha256:
             raise UpdateError("The downloaded installer could not be verified.")
-    lock = OperationLock(paths.data_dir / "account-operation.lock")
-    lock.__enter__()
-    try:
+    with ExitStack() as locks:
+        locks.enter_context(OperationLock(paths.data_dir / "account-operation.lock"))
+        locks.enter_context(OperationLock(paths.data_dir / ANTIGRAVITY_ROTATION_LOCK))
         with closing(sqlite3.connect(paths.db_path.as_uri() + "?mode=ro", uri=True)) as source:
             if source.execute("SELECT count(*) FROM pending_continuations").fetchone()[0]:
                 raise UpdateError("Continuation is pending. Install the update after it finishes.")
@@ -292,10 +292,7 @@ def begin_install(release: Release, installer: Path) -> OperationLock:
                 f"/DIR={directory}",
             ],
         )
-        return lock
-    except Exception:
-        lock.__exit__(None, None, None)
-        raise
+        return locks.pop_all()
 
 
 def _require_direct_distribution() -> None:

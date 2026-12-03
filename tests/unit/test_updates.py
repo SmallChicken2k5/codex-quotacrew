@@ -9,7 +9,7 @@ import pytest
 
 from codex_account_manager import updates
 from codex_account_manager.core.errors import OperationBusyError
-from codex_account_manager.core.operation_lock import OperationLock
+from codex_account_manager.core.operation_lock import ANTIGRAVITY_ROTATION_LOCK, OperationLock
 from codex_account_manager.storage.database import connect
 from codex_account_manager.storage.repositories import SettingsRepository
 from tests.fakes import account_identity
@@ -190,8 +190,8 @@ async def test_verified_install_preserves_data_and_holds_account_lock_until_exit
     await SettingsRepository().set("keep_in_tray", "true")
     lock = updates.begin_install(release, installer)
     try:
-        with pytest.raises(OperationBusyError):
-            with OperationLock(migrated_db.data_dir / "account-operation.lock"):
+        for filename in ("account-operation.lock", ANTIGRAVITY_ROTATION_LOCK):
+            with pytest.raises(OperationBusyError), OperationLock(migrated_db.data_dir / filename):
                 pass
         assert await SettingsRepository().get("keep_in_tray") == "true"
         assert len(list((migrated_db.data_dir / "backups").glob("before-update-*.db.bak"))) == 1
@@ -206,7 +206,7 @@ async def test_verified_install_preserves_data_and_holds_account_lock_until_exit
 
 
 @pytest.mark.parametrize(
-    "fault", ["pending", "lock", "tampered", "location", "source", "downgrade"]
+    "fault", ["pending", "lock", "antigravity", "tampered", "location", "source", "downgrade"]
 )
 async def test_install_rejects_active_work_tampering_and_unsupported_installations(
     migrated_db, monkeypatch, tmp_path, fault
@@ -237,8 +237,9 @@ async def test_install_rejects_active_work_tampering_and_unsupported_installatio
                 )
             ]
         )
-    elif fault == "lock":
-        held = OperationLock(migrated_db.data_dir / "account-operation.lock")
+    elif fault in {"lock", "antigravity"}:
+        filename = ANTIGRAVITY_ROTATION_LOCK if fault == "antigravity" else "account-operation.lock"
+        held = OperationLock(migrated_db.data_dir / filename)
         held.__enter__()
     elif fault == "tampered":
         installer.write_bytes(b"x" * len(PACKAGE))

@@ -176,7 +176,9 @@ class AntigravityView(BaseView):
         self._monitoring_enabled = False
         self._active_email: str | None = None
         self._backup_due: dict[str, float] = {}
-        self._backup_errors: dict[str, str] = {}
+        self._quota_errors: dict[str, str] = {}
+        self._quota_feedback_email: str | None = None
+        self._shown_accounts: tuple[tuple, ...] | None = None
         self._hook_executable = _cx_executable() if sys.platform == "win32" else None
         self._shown_quotas: tuple[tuple[QuotaBucket, str], ...] = ()
         self._dialogs: set[QDialog] = set()
@@ -288,6 +290,9 @@ class AntigravityView(BaseView):
             self.reload_quota.clicked.connect(self.refresh)
         quota_header.addWidget(self.reload_quota)
         quota_body.addLayout(quota_header)
+        self.quota_feedback = _text("", "Accent")
+        self.quota_feedback.hide()
+        quota_body.addWidget(self.quota_feedback)
         self.quotas = table_widget(
             [tr("Model group"), tr("Window"), tr("Quota left"), tr("Next reset")]
         )
@@ -424,12 +429,22 @@ class AntigravityView(BaseView):
                 self._refresh_backup_quota(profile.email, automatic=True)
                 return
 
+    @property
+    def rotation_busy(self) -> bool:
+        return self._rotation_busy
+
+    def refresh_from_shortcut(self) -> None:
+        if self.reload_quota.isEnabled():
+            self.reload_quota.click()
+        elif not self._rotation_busy:
+            self.refresh()
+
     def _refresh_selected_quota(self) -> None:
         profile = self._select_profile()
         if profile is None or self._rotation_busy:
             return
         if profile.email == self._active_email:
-            self._refresh_live_quota()
+            self._refresh_live_quota(expected_email=profile.email)
         elif profile.has_signin:
             self._refresh_backup_quota(profile.email)
 
@@ -440,37 +455,58 @@ class AntigravityView(BaseView):
             await refresh_saved_quota(find_cli(), email)
 
         def finished(success: bool, message: str) -> None:
-            if success:
-                self._backup_errors.pop(email, None)
-            else:
-                self._backup_errors[email] = message
-            self._update_quota_status(self._select_profile())
+            self._remember_quota_error(email, success, message)
 
         if not automatic:
-            self._rotation_message(tr("Refreshing Antigravity quota…"))
+            self._quota_message(email, tr("Refreshing Antigravity quota…"))
         self._run_rotation_action(
             read(),
             lambda _: tr("Quota refreshed for {account}.", account=email),
             finished,
             quiet=automatic,
+            quota_email=email,
         )
 
-    def _refresh_live_quota(self, *, automatic: bool = False) -> None:
+    def _refresh_live_quota(
+        self, *, automatic: bool = False, expected_email: str | None = None
+    ) -> None:
         if self._rotation_busy or sys.platform != "win32":
             return
         group = self.model_group.currentData()
+        active_email = self._active_email
 
         async def read() -> QuotaRefresh:
-            return await refresh_quota(find_cli(), group)
+            return await refresh_quota(find_cli(), group, expected_email=expected_email)
 
         def observed(result: QuotaRefresh) -> str:
             message = self._active_message(result.email, "Quota refreshed for {account}.")
+            self._quota_errors.pop(result.email, None)
             if automatic and result.remaining is False and self.auto_switch.isChecked():
                 QTimer.singleShot(0, self, lambda: self._try_auto_switch(result.email, group))
             return message
 
-        self._rotation_message(tr("Refreshing Antigravity quota…"))
-        self._run_rotation_action(read(), observed)
+        def finished(success: bool, message: str) -> None:
+            if active_email is not None:
+                self._remember_quota_error(active_email, success, message)
+
+        if expected_email is not None:
+            self._quota_message(expected_email, tr("Refreshing Antigravity quota…"))
+        self._run_rotation_action(
+            read(), observed, finished, quiet=automatic, quota_email=expected_email
+        )
+
+    def _remember_quota_error(self, email: str, success: bool, message: str) -> None:
+        if success:
+            self._quota_errors.pop(email, None)
+        else:
+            self._quota_errors[email] = message
+        self._update_quota_status(self._select_profile())
+
+    def _quota_message(self, email: str, message: str) -> None:
+        self._quota_feedback_email = email
+        self.quota_feedback.setText(message)
+        profile = self._select_profile()
+        self.quota_feedback.setVisible(profile is not None and profile.email == email)
 
     def _try_auto_switch(self, email: str, group: str) -> None:
         if (
@@ -543,6 +579,7 @@ class AntigravityView(BaseView):
         on_finished: Callable[[bool, str], None] | None = None,
         *,
         quiet: bool = False,
+        quota_email: str | None = None,
     ) -> None:
         if self._rotation_busy:
             coroutine.close()
@@ -551,7 +588,7 @@ class AntigravityView(BaseView):
         self.capture.setEnabled(False)
         self.check_switch.setEnabled(False)
         self._enable_account_actions(self._select_profile())
-        self.reload_quota.setEnabled(False)
+        self._enable_quota_refresh(self._select_profile())
 
         def finish(success: bool, message: str) -> None:
             self._rotation_busy = False
@@ -560,7 +597,10 @@ class AntigravityView(BaseView):
             self._enable_account_actions(self._select_profile())
             self._enable_quota_refresh(self._select_profile())
             if not quiet:
-                self._rotation_message(message)
+                if quota_email is not None:
+                    self._quota_message(quota_email, message)
+                else:
+                    self._rotation_message(message)
             self._changed(None)
             if on_finished is not None:
                 on_finished(success, message)
@@ -636,7 +676,6 @@ class AntigravityView(BaseView):
         manual.clicked.connect(add_email_only)
         save.clicked.connect(save_account)
         dialog.show()
-        self._open_client(dialog)
 
     def _check_rotation(self) -> None:
         if self._rotation_busy or sys.platform != "win32":
@@ -686,7 +725,8 @@ class AntigravityView(BaseView):
             profile.email for profile in profiles if profile.has_signin
         }:
             self._backup_due.pop(email, None)
-            self._backup_errors.pop(email, None)
+        for email in self._quota_errors.keys() - {profile.email for profile in profiles}:
+            self._quota_errors.pop(email, None)
         self._sync_quota_timer()
         can_rotate = sys.platform == "win32" and sum(p.has_signin for p in profiles) >= 2
         self.auto_switch.setEnabled(can_rotate)
@@ -738,28 +778,43 @@ class AntigravityView(BaseView):
             if self._profiles
             else tr("Add a Google account to track its quota here."),
         )
+        color = self.palette().color(QPalette.ColorRole.Text).name()
+        display = tuple(
+            (
+                profile.email,
+                profile.alias,
+                profile.plan,
+                color if profile.preferred else None,
+                self._sign_in_status(profile),
+                self._observation(profile),
+            )
+            for profile in accounts
+        )
+        if self._shown_accounts == display:
+            self._show_selected()
+            return
+        self._shown_accounts = display
         index = 0
         with QSignalBlocker(self.accounts):
             self.accounts.setRowCount(len(accounts))
-            for row, profile in enumerate(accounts):
+            for row, (email, alias, plan, star, sign_in, updated) in enumerate(display):
                 item = self._row(
                     self.accounts,
                     row,
                     (
-                        profile.alias,
-                        profile.email,
-                        "" if profile.plan else tr("Unknown plan"),
-                        self._sign_in_status(profile),
-                        self._observation(profile),
+                        alias,
+                        email,
+                        "" if plan else tr("Unknown plan"),
+                        sign_in,
+                        updated,
                     ),
                 )
-                item.setData(Qt.ItemDataRole.UserRole, profile.email)
-                if profile.preferred:
-                    color = self.palette().color(QPalette.ColorRole.Text).name()
-                    item.setIcon(make_icon("star-filled", color, 14))
+                item.setData(Qt.ItemDataRole.UserRole, email)
+                if star is not None:
+                    item.setIcon(make_icon("star-filled", star, 14))
                     item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, tr("Preferred account"))
-                if profile.plan and (plan_item := self.accounts.item(row, 2)) is not None:
-                    title = ANTIGRAVITY_PLANS[profile.plan]
+                if plan and (plan_item := self.accounts.item(row, 2)) is not None:
+                    title = ANTIGRAVITY_PLANS[plan]
                     plan_item.setToolTip(tr("Plan selected in QuotaCrew."))
                     plan_item.setData(Qt.ItemDataRole.AccessibleTextRole, title)
                     badge = label(title, "PlanBadge")
@@ -776,7 +831,7 @@ class AntigravityView(BaseView):
                     self.accounts.setCellWidget(row, 2, host)
                 else:
                     self.accounts.removeCellWidget(row, 2)
-                if selected_email == profile.email:
+                if selected_email == email:
                     index = row
             if accounts:
                 self.accounts.selectRow(index)
@@ -810,9 +865,13 @@ class AntigravityView(BaseView):
         self._enable_account_actions(profile)
         self.switch.setText(
             tr(
-                "Switch now"
-                if profile and profile.has_signin and sys.platform == "win32"
-                else "Switch manually"
+                "Active"
+                if profile and profile.email == self._active_email
+                else (
+                    "Switch now"
+                    if profile and profile.has_signin and sys.platform == "win32"
+                    else "Switch manually"
+                )
             )
         )
         self.pin.setText(
@@ -825,12 +884,23 @@ class AntigravityView(BaseView):
             else tr("Model quotas")
         )
         self._update_quota_status(profile)
+        self.quota_feedback.setVisible(
+            profile is not None and profile.email == self._quota_feedback_email
+        )
         self._enable_quota_refresh(profile)
         self._show_quota_rows(buckets)
 
     def _enable_account_actions(self, profile: AntigravityProfile | None) -> None:
-        for button in (self.switch, self.pin, self.edit, self.remove):
-            button.setEnabled(profile is not None and not self._rotation_busy)
+        selected = profile is not None and not self._rotation_busy
+        active = profile is not None and profile.email == self._active_email
+        for button in (self.pin, self.edit, self.remove):
+            button.setEnabled(selected)
+        self.switch.setEnabled(selected and not active)
+        self.switch.setToolTip(
+            tr("{account} is already signed in.", account=profile.alias)
+            if active and profile
+            else ""
+        )
         self.add.setEnabled(not self._rotation_busy)
 
     def _enable_quota_refresh(self, profile: AntigravityProfile | None) -> None:
@@ -858,7 +928,7 @@ class AntigravityView(BaseView):
             return
         active = profile.email == self._active_email
         backup = sys.platform == "win32" and profile.has_signin and not active
-        error = self._backup_errors.get(profile.email) if backup else None
+        error = self._quota_errors.get(profile.email)
         if error:
             cadence = tr("Last refresh failed")
         elif active and self._monitoring_enabled:

@@ -203,6 +203,11 @@ def test_update_errors_restore_controls_and_shutdown_plan_blocks_install(window,
     panel._update()
     submit.assert_not_called()
     assert "shutdown" in panel.status.text()
+    window._power_active = False
+    window.antigravity._rotation_busy = True
+    panel.install.click()
+    submit.assert_not_called()
+    assert not panel.can_restart()
 
 
 def test_loading_waits_for_both_job_lists_and_clears_on_error(window):
@@ -2399,6 +2404,11 @@ def test_settings_tools_back_and_provider_links_keep_navigation_in_sync(window, 
     monkeypatch.setattr(window.antigravity, "show_setup", lambda: calls.append("setup"))
     buttons["Connect CLI"].click()
     assert window.stack.currentWidget() is window.antigravity and calls == ["setup"]
+    monkeypatch.setattr(
+        window.antigravity, "refresh_from_shortcut", lambda: calls.append("refresh")
+    )
+    window._refresh_current()
+    assert calls == ["setup", "refresh"]
 
 
 def test_account_table_headers_sort_each_column_and_plan_is_badged(window):

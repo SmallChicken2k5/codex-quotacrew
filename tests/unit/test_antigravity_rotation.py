@@ -337,6 +337,8 @@ async def test_refresh_active_quota_never_activates_a_different_signin(
     monkeypatch.setattr(rotation, "_quota", probe)
     agy = tmp_path / "agy.exe"
     assert await rotation.refresh_quota(agy, "gemini") == rotation.QuotaRefresh(first.email, False)
+    with pytest.raises(rotation.RotationError, match="account changed"):
+        await rotation.refresh_quota(agy, "gemini", expected_email="other@example.test")
     probe.assert_awaited_once_with(agy, first.email, "gemini")
     assert active[0] == first and writes == []
 

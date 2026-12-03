@@ -31,7 +31,7 @@ from codex_account_manager.antigravity_interruption import (
 )
 from codex_account_manager.core import protection
 from codex_account_manager.core.errors import AccountManagerError
-from codex_account_manager.core.operation_lock import OperationLock
+from codex_account_manager.core.operation_lock import ANTIGRAVITY_ROTATION_LOCK, OperationLock
 from codex_account_manager.core.paths import paths
 from codex_account_manager.platform import antigravity_app
 from codex_account_manager.storage.database import connect
@@ -185,7 +185,7 @@ def _activate(executable: Path, expected: str, signin: SignIn) -> None:
 
 
 def _locked() -> OperationLock:
-    return OperationLock(paths.data_dir / "antigravity-rotation.lock")
+    return OperationLock(paths.data_dir / ANTIGRAVITY_ROTATION_LOCK)
 
 
 async def capture_signin() -> str:
@@ -410,10 +410,14 @@ async def rotate(executable: Path, group: str, desktop: Path | None = None) -> R
         return await _rotate(executable, group, desktop)
 
 
-async def refresh_quota(executable: Path, group: str) -> QuotaRefresh:
+async def refresh_quota(
+    executable: Path, group: str, *, expected_email: str | None = None
+) -> QuotaRefresh:
     """Read the shared active sign-in without moving it or reopening Antigravity."""
     with _locked():
         email = _current().email
+        if expected_email is not None and email != expected_email:
+            raise RotationError("The Antigravity account changed before the quota check.")
         return QuotaRefresh(email, await _quota(executable, email, group))
 
 

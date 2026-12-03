@@ -11,6 +11,8 @@ from pathlib import Path
 
 from codex_account_manager.core.errors import OperationBusyError, TransactionError
 
+ANTIGRAVITY_ROTATION_LOCK = "antigravity-rotation.lock"
+
 
 class OperationLock:
     def __init__(self, path: Path):

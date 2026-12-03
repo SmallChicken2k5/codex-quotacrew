@@ -318,7 +318,14 @@ class MainWindow(QMainWindow):
 
         self.updates = UpdatesPanel(
             self.runner,
-            lambda: not self._switching and not self._power_active and not self.settings.cli.busy,
+            lambda: (
+                not (
+                    self._switching
+                    or self.antigravity.rotation_busy
+                    or self._power_active
+                    or self.settings.cli.busy
+                )
+            ),
         )
         self.settings.tabs.addTab(self.updates, tr("Updates"))
         self.updates.restart_requested.connect(self._quit)
@@ -591,7 +598,11 @@ class MainWindow(QMainWindow):
             search.selectAll()
 
     def _refresh_current(self) -> None:
-        self._views[self.stack.currentIndex()].refresh()
+        view = self._views[self.stack.currentIndex()]
+        if view is self.antigravity:
+            self.antigravity.refresh_from_shortcut()
+        else:
+            view.refresh()
 
     def _open_tool(self, index: int) -> None:
         self._navigate(index)

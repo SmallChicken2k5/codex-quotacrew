@@ -190,6 +190,9 @@ async def test_manual_switch_and_quota_view(qt_app, migrated_db, monkeypatch):
             .contains(view.reload_quota.mapTo(scroll.viewport(), view.reload_quota.rect().center()))
         )
         assert view.accounts.rowCount() == 2
+        original = view.accounts.item(0, 0)
+        view._loaded(await store.list())
+        assert view.accounts.item(0, 0) is original
         assert view.accounts.item(0, 0).text() == "Studio"
         assert not view.accounts.item(0, 0).icon().isNull()
         assert view.accounts.cellWidget(0, 2).findChild(QLabel).text() == "Google AI Ultra 20×"
@@ -269,8 +272,8 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
         switched.append((path, group, email))
         return Rotation(email, True)
 
-    async def refresh_quota(path, group):
-        refreshed.append((path, group))
+    async def refresh_quota(path, group, *, expected_email=None):
+        refreshed.append((path, group, expected_email))
         return QuotaRefresh("a@example.test", False)
 
     async def refresh_saved_quota(path, email):
@@ -291,15 +294,13 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
     try:
         view.add.click()
         dialog = next(iter(view._dialogs))
-        assert opened == [Path("C:/Antigravity/Antigravity.exe")]
+        assert not opened
         assert not dialog.findChildren(QLineEdit)
         assert not captured
-        save_button = next(
-            button
-            for button in dialog.findChildren(QPushButton)
-            if button.text() == "Save signed-in account"
-        )
-        save_button.click()
+        buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
+        buttons["Open Antigravity"].click()
+        assert opened == [Path("C:/Antigravity/Antigravity.exe")]
+        buttons["Save signed-in account"].click()
         await runner.finish()
         await runner.finish()
         assert captured == [True]
@@ -336,12 +337,18 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
         view.quota_timer.timeout.emit()
         await runner.finish()
         await runner.finish()
-        assert refreshed == [(executable, "gemini")] and not checked and not switched
-        assert view.rotation_feedback.text() == "Quota refreshed for a@example.test."
+        assert refreshed == [(executable, "gemini", None)] and not checked and not switched
+        assert view.rotation_feedback.text() == "Sign-in saved for a@example.test."
         view.accounts.selectRow(1)
         assert view.quotas.item(0, 0).text() == "Claude / GPT"
         assert view.quotas.item(0, 1).text() == "7 days"
         assert view.quotas.item(0, 3).text() == "—"
+        assert not view.switch.isEnabled()
+        view.refresh_from_shortcut()
+        await runner.finish()
+        await runner.finish()
+        assert refreshed[-1] == (executable, "gemini", "a@example.test")
+        assert view.quota_feedback.text() == "Quota refreshed for a@example.test."
         view._loaded([replace(profile, has_signin=True) for profile in await view.store.list()])
         backup_row = next(
             row
@@ -349,6 +356,7 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
             if view.accounts.item(row, 1).text() == "b@example.test"
         )
         view.accounts.selectRow(backup_row)
+        assert view.quota_feedback.isHidden()
         assert view.quota_status.text() == "Auto-refresh every 5 min"
         view.reload_quota.click()
         assert not any(
@@ -358,6 +366,7 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
         await runner.finish()
         assert view.edit.isEnabled() and view.switch.isEnabled()
         assert refreshed_backups == [(executable, "b@example.test")]
+        assert view.quota_feedback.text() == "Quota refreshed for b@example.test."
         assert view._active_email == "a@example.test"
         view._loaded([replace(profile, has_signin=True) for profile in await view.store.list()])
         assert view.backup_quota_timer.isActive()
@@ -384,8 +393,9 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
         assert view.rotation_feedback.text() == "Switched to b@example.test."
 
         view._loaded([replace(profile, has_signin=True) for profile in await view.store.list()])
+        assert view.switch.text() == "Active" and not view.switch.isEnabled()
+        view.accounts.selectRow(1)
         assert view.switch.text() == "Switch now"
-        assert view.accounts.currentRow() >= 0
         selected = view.accounts.item(view.accounts.currentRow(), 1).text()
         view.switch.click()
         await runner.finish()
