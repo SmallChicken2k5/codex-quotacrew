@@ -39,6 +39,16 @@ from codex_account_manager.storage.database import connect
 _TARGET = "gemini:antigravity"
 _PURPOSE = b"QuotaCrew Antigravity Windows sign-in v1"
 _SETTINGS = '{"modelProvider":"","useG1Credits":false}'
+_PRINT_USAGE_ARGS = (
+    "--settings",
+    _SETTINGS,
+    "--print",
+    "/usage",
+    "--output-format",
+    "json",
+    "--print-timeout",
+    "20s",
+)
 
 
 class _Credential(ctypes.Structure):
@@ -260,14 +270,7 @@ async def _quota(executable: Path, email: str, group: str) -> bool | None:
     try:
         process = await asyncio.create_subprocess_exec(
             str(executable),
-            "--settings",
-            _SETTINGS,
-            "--print",
-            "/usage",
-            "--output-format",
-            "json",
-            "--print-timeout",
-            "20s",
+            *_PRINT_USAGE_ARGS,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,

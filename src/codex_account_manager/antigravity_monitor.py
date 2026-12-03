@@ -17,6 +17,7 @@ from time import time
 
 from codex_account_manager.antigravity import normalize_email, parse_buckets, record_statusline
 from codex_account_manager.antigravity_rotation import (
+    _PRINT_USAGE_ARGS,
     _PURPOSE,
     _SETTINGS,
     RotationError,
@@ -30,7 +31,7 @@ from codex_account_manager.core.files import atomic_write, restrict_access
 from codex_account_manager.core.paths import paths
 
 BACKUP_REFRESH_SECONDS = 300
-_PROBE_TIMEOUT = 15
+_PROBE_TIMEOUT = 35
 _MAX_RESPONSE = 256 * 1024
 _MAX_LOG = 512 * 1024
 _ABANDONED_AFTER = 3600
@@ -72,8 +73,11 @@ def _probe_environment(home: Path) -> dict[str, str]:
 
 
 def _verify_identity(log_path: Path, expected: str) -> None:
-    with log_path.open("r", encoding="utf-8", errors="replace") as stream:
-        log = stream.read(_MAX_LOG + 1)
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as stream:
+            log = stream.read(_MAX_LOG + 1)
+    except FileNotFoundError:
+        raise RotationError("Antigravity could not verify the isolated quota account.") from None
     identities = {
         normalize_email(match[1])
         for line in log.splitlines()
@@ -83,11 +87,10 @@ def _verify_identity(log_path: Path, expected: str) -> None:
         raise RotationError("Antigravity could not verify the isolated quota account.")
 
 
-async def _read_usage(executable: Path, home: Path) -> bytes:
+async def _read_usage(executable: Path, home: Path) -> dict:
     process = await asyncio.create_subprocess_exec(
         str(executable),
-        "usage",
-        "--json",
+        *_PRINT_USAGE_ARGS,
         cwd=home,
         env=_probe_environment(home),
         stdin=asyncio.subprocess.DEVNULL,
@@ -105,17 +108,31 @@ async def _read_usage(executable: Path, home: Path) -> bytes:
             except ProcessLookupError:
                 pass
             await process.communicate()
+    if len(output) > _MAX_RESPONSE:
+        raise RotationError("Antigravity returned an unreadable quota report.")
     if process.returncode:
-        if b"authentication required" in error.lower() or b"not signed in" in error.lower():
+        # Some CLI versions place errors in the JSON output instead of stderr.
+        message = output.lower() + error[:_MAX_RESPONSE].lower()
+        if any(
+            marker in message
+            for marker in (
+                b"authentication required",
+                b"not signed in",
+                b"invalid_grant",
+                b"token has been expired or revoked",
+            )
+        ):
             raise RotationError(
                 "Sign in again to refresh quota for this saved Antigravity account."
             )
-        raise RotationError(
-            "Could not refresh backup quota. Check that the Antigravity CLI is up to date."
-        )
-    if len(output) > _MAX_RESPONSE:
+        raise RotationError("Could not read quota from the Antigravity CLI.")
+    try:
+        report = json.loads(output)
+    except (ValueError, RecursionError):
+        raise RotationError("Antigravity returned an unreadable quota report.") from None
+    if not isinstance(report, dict):
         raise RotationError("Antigravity returned an unreadable quota report.")
-    return output
+    return report
 
 
 def _probe_root() -> Path:
@@ -148,7 +165,7 @@ async def _fetch_quota(executable: Path, signin: SignIn) -> tuple[dict, SignIn]:
             token = profile / "antigravity-oauth-token"
             atomic_write(token, signin.blob)
             atomic_write(profile / "settings.json", _SETTINGS.encode())
-            report = json.loads(await _read_usage(executable, home))
+            report = await _read_usage(executable, home)
             _verify_identity(profile / "cli.log", signin.email)
             updated = SignIn.from_blob(token.read_bytes())
             if updated.email != signin.email:
@@ -159,9 +176,9 @@ async def _fetch_quota(executable: Path, signin: SignIn) -> tuple[dict, SignIn]:
             return buckets, updated
     except TimeoutError:
         raise RotationError("Antigravity quota check could not complete.") from None
-    except (OSError, ValueError, RecursionError):
+    except OSError:
         raise RotationError(
-            "Could not refresh backup quota. Check that the Antigravity CLI is up to date."
+            "QuotaCrew could not access the local files needed to refresh backup quota."
         ) from None
 
 

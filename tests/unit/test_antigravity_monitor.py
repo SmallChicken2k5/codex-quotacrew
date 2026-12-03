@@ -20,23 +20,21 @@ def _signin(email: str, token: str) -> bytes:
     return json.dumps({"id_token_email": email, "token": {"fixture": token}}).encode()
 
 
-def _report() -> bytes:
-    return json.dumps(
-        {
-            "status": "SUCCESS",
-            "num_turns": 0,
-            "command": {
-                "name": "usage",
-                "data": {
-                    "groups": [
-                        {
-                            "buckets": [{"id": "gemini-weekly", "remaining_fraction": 0.62}],
-                        }
-                    ]
-                },
+def _report() -> dict:
+    return {
+        "status": "SUCCESS",
+        "num_turns": 0,
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "buckets": [{"id": "gemini-weekly", "remaining_fraction": 0.62}],
+                    }
+                ]
             },
-        }
-    ).encode()
+        },
+    }
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows backup quota provider")
@@ -126,6 +124,48 @@ def test_quota_environment_excludes_inherited_accounts_and_settings(tmp_path, mo
     assert "GEMINI_API_KEY" not in env
     assert "GOOGLE_APPLICATION_CREDENTIALS" not in env
     assert "AGY_ADC_AUTH" not in env
+
+
+@pytest.mark.parametrize(
+    ("code", "stdout", "stderr", "expected"),
+    [
+        (0, json.dumps(_report()).encode(), b"", None),
+        (1, b"", b"unexpected error", "Could not read quota"),
+        (0, b"non-JSON report", b"", "unreadable quota report"),
+        (1, b'{"error":"invalid_grant"}', b"", "Sign in again"),
+        (1, b"", b"Authentication required", "Sign in again"),
+    ],
+)
+async def test_quota_cli_uses_the_print_command_supported_before_1_5_22(
+    tmp_path, monkeypatch, code, stdout, stderr, expected
+):
+    class Process:
+        returncode = code
+
+        async def communicate(self):
+            return stdout, stderr
+
+    async def create(*args, **kwargs):
+        # agy 1.5.20 accepts /usage in print mode, but has no usage subcommand.
+        assert args[1:] == (
+            "--settings",
+            rotation._SETTINGS,
+            "--print",
+            "/usage",
+            "--output-format",
+            "json",
+            "--print-timeout",
+            "20s",
+        )
+        assert kwargs["cwd"] == tmp_path
+        return Process()
+
+    monkeypatch.setattr(monitor.asyncio, "create_subprocess_exec", create)
+    if expected is None:
+        assert await monitor._read_usage(Path("agy.exe"), tmp_path) == _report()
+    else:
+        with pytest.raises(rotation.RotationError, match=expected):
+            await monitor._read_usage(Path("agy.exe"), tmp_path)
 
 
 def test_abandoned_temp_probe_is_removed_without_touching_recent_or_unrelated_directories(
