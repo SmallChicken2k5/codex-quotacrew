@@ -88,6 +88,20 @@ EN = {
 }
 
 TR = {
+    "Open logs": "Günlükleri aç",
+    "Could not open the QuotaCrew log folder.": "QuotaCrew günlük klasörü açılamadı.",
+    "Switch requested. Waiting for the current quota check…": "Geçiş istendi. Geçerli kota denetimi bekleniyor…",
+    "Waiting for quota…": "Kota bekleniyor…",
+    "Switching…": "Geçiliyor…",
+    "Checking saved Antigravity sign-ins…": "Kayıtlı Antigravity oturumları denetleniyor…",
+    "Closing Antigravity App…": "Antigravity uygulaması kapatılıyor…",
+    "Activating the saved Antigravity sign-in…": "Kayıtlı Antigravity oturumu etkinleştiriliyor…",
+    "Verifying the selected Antigravity sign-in…": "Seçilen Antigravity oturumu doğrulanıyor…",
+    "Restoring the previous Antigravity sign-in…": "Önceki Antigravity oturumu geri yükleniyor…",
+    "Reopening Antigravity App…": "Antigravity uygulaması yeniden açılıyor…",
+    "Switched to {account}. Open Antigravity App from the Start menu.": "{account} hesabına geçildi. Antigravity uygulamasını Başlat menüsünden açın.",
+    "Close the separate Antigravity CLI (agy) session and try again.": "Ayrı Antigravity CLI (agy) oturumunu kapatıp yeniden deneyin.",
+    "Close the Antigravity IDE or other Antigravity windows and try again.": "Antigravity IDE'yi veya açık diğer Antigravity pencerelerini kapatıp yeniden deneyin.",
     "<1%": "<1%",
     "5 hours": "5 saat",
     "7 days": "7 gün",

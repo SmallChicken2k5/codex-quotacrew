@@ -1,6 +1,20 @@
 """Brazilian Portuguese translations for the QuotaCrew interface."""
 
 PT_BR: dict[str, str] = {
+    "Open logs": "Abrir logs",
+    "Could not open the QuotaCrew log folder.": "Não foi possível abrir a pasta de logs do QuotaCrew.",
+    "Switch requested. Waiting for the current quota check…": "Troca solicitada. Aguardando a verificação de cota atual…",
+    "Waiting for quota…": "Aguardando cota…",
+    "Switching…": "Trocando…",
+    "Checking saved Antigravity sign-ins…": "Verificando os logins salvos do Antigravity…",
+    "Closing Antigravity App…": "Fechando o aplicativo Antigravity…",
+    "Activating the saved Antigravity sign-in…": "Ativando o login salvo do Antigravity…",
+    "Verifying the selected Antigravity sign-in…": "Validando o login selecionado do Antigravity…",
+    "Restoring the previous Antigravity sign-in…": "Restaurando o login anterior do Antigravity…",
+    "Reopening Antigravity App…": "Reabrindo o aplicativo Antigravity…",
+    "Switched to {account}. Open Antigravity App from the Start menu.": "Conta alterada para {account}. Abra o Antigravity pelo menu Iniciar.",
+    "Close the separate Antigravity CLI (agy) session and try again.": "Feche a sessão separada do Antigravity CLI (agy) e tente novamente.",
+    "Close the Antigravity IDE or other Antigravity windows and try again.": "Feche o Antigravity IDE ou outras janelas do Antigravity e tente novamente.",
     "<1%": "<1%",
     "5 hours": "5 horas",
     "7 days": "7 dias",

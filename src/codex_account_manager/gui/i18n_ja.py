@@ -1,6 +1,20 @@
 """Japanese desktop interface messages."""
 
 JA = {
+    "Open logs": "ログを開く",
+    "Could not open the QuotaCrew log folder.": "QuotaCrew のログフォルダーを開けませんでした。",
+    "Switch requested. Waiting for the current quota check…": "切り替えを受け付けました。実行中の使用枠の確認を待っています…",
+    "Waiting for quota…": "使用枠の確認待ち…",
+    "Switching…": "切り替え中…",
+    "Checking saved Antigravity sign-ins…": "保存済みの Antigravity ログイン情報を確認しています…",
+    "Closing Antigravity App…": "Antigravity アプリを終了しています…",
+    "Activating the saved Antigravity sign-in…": "保存済みの Antigravity ログインを有効にしています…",
+    "Verifying the selected Antigravity sign-in…": "選択した Antigravity ログインを検証しています…",
+    "Restoring the previous Antigravity sign-in…": "前の Antigravity ログインを復元しています…",
+    "Reopening Antigravity App…": "Antigravity アプリを開き直しています…",
+    "Switched to {account}. Open Antigravity App from the Start menu.": "{account} に切り替えました。スタート メニューから Antigravity アプリを開いてください。",
+    "Close the separate Antigravity CLI (agy) session and try again.": "別に開いている Antigravity CLI (agy) セッションを終了して再試行してください。",
+    "Close the Antigravity IDE or other Antigravity windows and try again.": "Antigravity IDE または他の Antigravity ウィンドウを閉じて再試行してください。",
     "<1%": "1%未満",
     "5 hours": "5時間",
     "7 days": "7日間",

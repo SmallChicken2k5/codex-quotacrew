@@ -254,6 +254,96 @@ async def test_manual_switch_and_quota_view(qt_app, migrated_db, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Antigravity controls")
+@pytest.mark.parametrize("source", ["active", "saved"])
+@pytest.mark.parametrize("quota_fails", [False, True])
+async def test_switch_now_queues_during_background_quota(qt_app, monkeypatch, source, quota_fails):
+    from PySide6.QtWidgets import QMessageBox
+
+    from codex_account_manager.antigravity import AntigravityProfile
+    from codex_account_manager.antigravity_rotation import QuotaRefresh, Rotation, RotationError
+    from codex_account_manager.gui import antigravity as ui
+
+    class Runner:
+        pending = None
+
+        def submit(self, coro, on_result, on_error):
+            assert self.pending is None
+            self.pending = (coro, on_result, on_error)
+
+        async def finish(self):
+            coro, result, error = self.pending
+            self.pending = None
+            try:
+                value = await coro
+            except Exception as exc:
+                error(exc)
+            else:
+                result(value)
+
+    active, target, other = (
+        AntigravityProfile(
+            email=f"{name}@example.test",
+            alias=name,
+            has_signin=True,
+            preferred=False,
+            observed_at=None,
+            quota=(),
+        )
+        for name in ("Active", "Target", "Other")
+    )
+    runner = Runner()
+    view = ui.AntigravityView(runner)
+    switched = []
+
+    async def refresh(*args, **kwargs):
+        if quota_fails:
+            raise RotationError("Quota check failed.")
+        return QuotaRefresh(active.email, False)
+
+    async def switch(_path, group, email, _desktop, *, progress):
+        switched.append((email, group))
+        progress("Reopening Antigravity App…")
+        assert view.rotation_feedback.text() == "Reopening Antigravity App…"
+        return Rotation(email, True)
+
+    answers = iter((QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes))
+    monkeypatch.setattr(ui.QMessageBox, "question", lambda *args: next(answers))
+    monkeypatch.setattr(ui, "find_cli", lambda: Path("agy.exe"))
+    monkeypatch.setattr(ui, "antigravity_executable", lambda: None)
+    monkeypatch.setattr(ui, "refresh_quota", refresh)
+    monkeypatch.setattr(ui, "refresh_saved_quota", refresh)
+    monkeypatch.setattr(ui, "switch_saved", switch)
+    monkeypatch.setattr(view, "_changed", lambda _: None)
+    try:
+        view._active_email = active.email
+        view._loaded([active, target, other])
+        view.accounts.selectRow(1)
+        view.model_group.setCurrentIndex(1)
+        if source == "saved":
+            view._refresh_backup_quota(other.email, automatic=True)
+        else:
+            view._refresh_live_quota(automatic=True)
+        assert view.switch.isEnabled()
+        view.switch.click()
+        assert view.switch.isEnabled() and view._manual_switch is None
+        view.switch.click()
+        assert not view.switch.isEnabled()
+        assert view.switch.text() == "Waiting for quota…"
+        view.accounts.selectRow(2)
+        view.model_group.setCurrentIndex(0)
+        assert not switched and view.rotation_busy
+        await runner.finish()
+        assert view.switch.text() == "Switching…" and not view.switch.isEnabled()
+        await runner.finish()
+        assert switched == [(target.email, "3p")] and not view.rotation_busy
+        assert view.rotation_feedback.text() == f"Switched to {target.email}."
+        assert view.switch.isEnabled()
+    finally:
+        view.deleteLater()
+        qt_app.processEvents()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Antigravity controls")
 async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
     qt_app, migrated_db, monkeypatch
 ):
@@ -304,8 +394,10 @@ async def test_window_saves_sign_in_checks_quota_and_pauses_auto_switch(
         checked.append((path, group))
         return Rotation("b@example.test", True)
 
-    async def switch_saved(path, group, email, desktop):
+    async def switch_saved(path, group, email, desktop, *, progress):
         switched.append((path, group, email))
+        progress("Verifying the selected Antigravity sign-in…")
+        assert view.rotation_feedback.text() == "Verifying the selected Antigravity sign-in…"
         return Rotation(email, True)
 
     async def refresh_quota(path, group, *, expected_email=None):

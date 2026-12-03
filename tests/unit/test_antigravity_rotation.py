@@ -390,9 +390,12 @@ async def test_failed_model_turn_switches_for_next_run_without_replaying(
     assert writes == [second.email]
 
 
-@pytest.mark.parametrize("immediate,valid", [(True, True), (True, False), (False, True)])
+@pytest.mark.parametrize(
+    "immediate,valid,reopen_fails",
+    [(True, True, False), (True, False, False), (False, True, False), (True, True, True)],
+)
 async def test_desktop_switch_closes_probes_and_reopens(
-    migrated_db, accounts, monkeypatch, tmp_path, immediate, valid
+    migrated_db, accounts, monkeypatch, tmp_path, caplog, immediate, valid, reopen_fails
 ):
     first, second, active, writes = accounts
     await rotation.capture_signin()
@@ -424,6 +427,8 @@ async def test_desktop_switch_closes_probes_and_reopens(
         assert path == app
         assert active[0] == (second if valid else first)
         actions.append("reopen")
+        if reopen_fails:
+            raise rotation.AccountManagerError("Could not reopen the desktop.")
 
     monkeypatch.setattr(rotation.antigravity_app, "close_for_switch", close)
     monkeypatch.setattr(rotation.antigravity_app, "reopen", reopen)
@@ -433,15 +438,23 @@ async def test_desktop_switch_closes_probes_and_reopens(
         if immediate
         else rotation.rotate(agy, "gemini", app)
     )
-    if valid:
-        assert await call == rotation.Rotation(second.email, True)
-        assert writes == [second.email]
-    else:
-        with pytest.raises(rotation.RotationError, match="saved session could not be verified"):
-            await call
-        assert writes == [second.email, first.email]
+    with caplog.at_level("INFO", logger=rotation.__name__):
+        if valid:
+            assert await call == rotation.Rotation(second.email, True, reopen_failed=reopen_fails)
+            assert writes == [second.email]
+        else:
+            with pytest.raises(rotation.RotationError, match="saved session could not be verified"):
+                await call
+            assert writes == [second.email, first.email]
     expected = ["close", "destination quota", "reopen"]
     assert actions == (expected if immediate else ["current quota", *expected])
+    assert all(
+        f"stage={stage}" in caplog.text
+        for stage in ("prepare", "close_app", "verify", "reopen_app")
+    )
+    assert ("stage=restore" in caplog.text) is not valid
+    assert ("could not reopen the app" in caplog.text) is reopen_fails
+    assert first.email not in caplog.text and second.email not in caplog.text
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Credential Manager is required")

@@ -1,6 +1,20 @@
 """Spanish desktop interface messages."""
 
 ES = {
+    "Open logs": "Abrir registros",
+    "Could not open the QuotaCrew log folder.": "No se pudo abrir la carpeta de registros de QuotaCrew.",
+    "Switch requested. Waiting for the current quota check…": "Cambio solicitado. Esperando la comprobación de cuota en curso…",
+    "Waiting for quota…": "Esperando la cuota…",
+    "Switching…": "Cambiando…",
+    "Checking saved Antigravity sign-ins…": "Comprobando las sesiones guardadas de Antigravity…",
+    "Closing Antigravity App…": "Cerrando la aplicación Antigravity…",
+    "Activating the saved Antigravity sign-in…": "Activando la sesión guardada de Antigravity…",
+    "Verifying the selected Antigravity sign-in…": "Verificando la sesión seleccionada de Antigravity…",
+    "Restoring the previous Antigravity sign-in…": "Restaurando la sesión anterior de Antigravity…",
+    "Reopening Antigravity App…": "Volviendo a abrir la aplicación Antigravity…",
+    "Switched to {account}. Open Antigravity App from the Start menu.": "Se cambió a {account}. Abre Antigravity desde el menú Inicio.",
+    "Close the separate Antigravity CLI (agy) session and try again.": "Cierra la sesión aparte de Antigravity CLI (agy) y vuelve a intentarlo.",
+    "Close the Antigravity IDE or other Antigravity windows and try again.": "Cierra Antigravity IDE u otras ventanas de Antigravity y vuelve a intentarlo.",
     "<1%": "<1%",
     "5 hours": "5 horas",
     "7 days": "7 días",

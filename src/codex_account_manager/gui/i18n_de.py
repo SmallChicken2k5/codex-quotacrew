@@ -1,6 +1,20 @@
 """German desktop interface messages."""
 
 DE = {
+    "Open logs": "Protokolle öffnen",
+    "Could not open the QuotaCrew log folder.": "Der QuotaCrew-Protokollordner konnte nicht geöffnet werden.",
+    "Switch requested. Waiting for the current quota check…": "Wechsel angefordert. Die laufende Kontingentprüfung wird abgewartet…",
+    "Waiting for quota…": "Warte auf Kontingent…",
+    "Switching…": "Wechsel läuft…",
+    "Checking saved Antigravity sign-ins…": "Gespeicherte Antigravity-Anmeldungen werden geprüft…",
+    "Closing Antigravity App…": "Antigravity-App wird geschlossen…",
+    "Activating the saved Antigravity sign-in…": "Gespeicherte Antigravity-Anmeldung wird aktiviert…",
+    "Verifying the selected Antigravity sign-in…": "Ausgewählte Antigravity-Anmeldung wird überprüft…",
+    "Restoring the previous Antigravity sign-in…": "Vorherige Antigravity-Anmeldung wird wiederhergestellt…",
+    "Reopening Antigravity App…": "Antigravity-App wird erneut geöffnet…",
+    "Switched to {account}. Open Antigravity App from the Start menu.": "Zu {account} gewechselt. Öffne die Antigravity-App über das Startmenü.",
+    "Close the separate Antigravity CLI (agy) session and try again.": "Schließe die separate Antigravity-CLI-Sitzung (agy) und versuche es erneut.",
+    "Close the Antigravity IDE or other Antigravity windows and try again.": "Schließe Antigravity IDE oder andere Antigravity-Fenster und versuche es erneut.",
     "<1%": "<1 %",
     "5 hours": "5 Stunden",
     "7 days": "7 Tage",

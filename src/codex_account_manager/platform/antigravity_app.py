@@ -8,7 +8,10 @@ from pathlib import Path
 import psutil
 
 from codex_account_manager.core.errors import AccountManagerError
+from codex_account_manager.core.logging import get_logger
 from codex_account_manager.core.windows_shell import launch_from_explorer
+
+log = get_logger(__name__)
 
 
 def processes(executable: Path) -> dict[int, float]:
@@ -45,6 +48,7 @@ def request_close(executable: Path, running: dict[int, float]) -> None:
         or win32process.GetWindowThreadProcessId(hwnd)[1] != pid
         for hwnd, pid in handles
     ):
+        log.info("Antigravity app shutdown blocked: no usable window")
         raise AccountManagerError("Open the Antigravity App window before trying to switch.")
     for hwnd, _ in handles:
         win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
@@ -60,6 +64,7 @@ async def close_for_switch(executable: Path) -> bool:
             while processes(executable):
                 await asyncio.sleep(0.25)
     except TimeoutError:
+        log.warning("Antigravity app shutdown timed out")
         raise AccountManagerError(
             "Antigravity stayed open. Finish or close its open work and try the switch again."
         ) from None

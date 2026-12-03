@@ -14,6 +14,7 @@ from ctypes import wintypes
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
 
 import psutil
 
@@ -31,11 +32,13 @@ from codex_account_manager.antigravity_interruption import (
 )
 from codex_account_manager.core import protection
 from codex_account_manager.core.errors import AccountManagerError
+from codex_account_manager.core.logging import get_logger
 from codex_account_manager.core.operation_lock import ANTIGRAVITY_ROTATION_LOCK, OperationLock
 from codex_account_manager.core.paths import paths
 from codex_account_manager.platform import antigravity_app
 from codex_account_manager.storage.database import connect
 
+log = get_logger(__name__)
 _TARGET = "gemini:antigravity"
 _PURPOSE = b"QuotaCrew Antigravity Windows sign-in v1"
 _SETTINGS = '{"modelProvider":"","useG1Credits":false}'
@@ -94,6 +97,7 @@ class Rotation:
     email: str
     switched: bool
     continued: bool | None = None
+    reopen_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -157,8 +161,14 @@ def _require_clients_closed(executable: Path, desktop: Path | None = None) -> No
         if name in cli_names | {"antigravity.exe", "antigravity ide.exe"} or (
             name == "language_server.exe" and (not path or "antigravity" in path.casefold())
         ):
+            if name in cli_names:
+                log.info("Antigravity switch blocked: separate CLI session is open")
+                raise RotationError(
+                    "Close the separate Antigravity CLI (agy) session and try again."
+                )
+            log.info("Antigravity switch blocked: another Antigravity client is open")
             raise RotationError(
-                "Exit Antigravity App, IDE and other agy sessions before switching."
+                "Close the Antigravity IDE or other Antigravity windows and try again."
             )
 
 
@@ -284,7 +294,10 @@ async def _quota(executable: Path, email: str, group: str) -> bool | None:
             if process.returncode is None:
                 process.kill()
                 await process.communicate()
-    except (OSError, TimeoutError):
+    except TimeoutError:
+        log.info("Antigravity quota verification timed out")
+        raise RotationError("Antigravity quota check could not complete.") from None
+    except OSError:
         raise RotationError("Antigravity quota check could not complete.") from None
     if _current().email != email:
         raise RotationError("The Antigravity account changed during the quota check.")
@@ -341,7 +354,22 @@ async def _switch(
     *,
     before_close: Callable[[], Awaitable[bool]] | None = None,
     continuation: Callable[[str], Awaitable[bool]] | None = None,
+    progress: Callable[[str], None] | None = None,
 ) -> Rotation:
+    started = monotonic()
+    manual = target is not None
+
+    def report(stage: str, message: str) -> None:
+        log.info(
+            "Antigravity switch stage=%s manual=%s elapsed_ms=%.0f",
+            stage,
+            manual,
+            (monotonic() - started) * 1000,
+        )
+        if progress is not None:
+            progress(message)
+
+    report("prepare", "Checking saved Antigravity sign-ins…")
     saved = await _saved_signins()
     if current.email not in saved:
         raise RotationError("Capture the current sign-in before enabling quota-based rotation.")
@@ -366,8 +394,9 @@ async def _switch(
         _require_clients_closed(executable, desktop)
         if before_close is not None and not await before_close():
             return Rotation(current.email, False)
+        report("close_app", "Closing Antigravity App…")
         reopen = await antigravity_app.close_for_switch(desktop)
-    switched = False
+    result: Rotation | None = None
     session_unavailable = False
     try:
         original = _current()
@@ -375,37 +404,57 @@ async def _switch(
             raise RotationError("The Antigravity account changed before rotation.")
         await _refresh_saved(original)
         for candidate in candidates:
+            report("activate", "Activating the saved Antigravity sign-in…")
             _activate(executable, original.email, candidate)
             try:
+                report("verify", "Verifying the selected Antigravity sign-in…")
                 available = await _quota(executable, candidate.email, group)
-                if available is True or target is not None:
+                if available is True or manual:
                     refreshed = _current()
                     if refreshed.email != candidate.email:
                         raise RotationError("The selected sign-in changed during rotation.")
                     await _refresh_saved(refreshed)
                     continued = await continuation(candidate.email) if continuation else None
-                    switched = True
-                    return Rotation(candidate.email, True, continued)
+                    result = Rotation(candidate.email, True, continued)
+                    break
             except AntigravityACPError:
+                log.info("Antigravity switch could not resume the conversation")
                 session_unavailable = True
             except RotationError:
-                if target is not None:
+                log.warning("Antigravity switch destination verification failed")
+                if manual:
                     raise RotationError(
                         "The saved session could not be verified. Sign in again and save the updated session."
                     ) from None
             finally:
-                if not switched:
+                if result is None:
+                    report("restore", "Restoring the previous Antigravity sign-in…")
                     _activate(executable, candidate.email, original)
-        if session_unavailable:
+        else:
+            if session_unavailable:
+                raise RotationError(
+                    "The backup sign-ins could not reopen the original Antigravity conversation."
+                )
             raise RotationError(
-                "The backup sign-ins could not reopen the original Antigravity conversation."
+                "Quota is exhausted and no captured account has verified quota for this group."
             )
-        raise RotationError(
-            "Quota is exhausted and no captured account has verified quota for this group."
-        )
     finally:
-        if desktop is not None and (reopen or (target is not None and switched)):
-            antigravity_app.reopen(desktop)
+        if desktop is not None and (reopen or (manual and result is not None)):
+            report("reopen_app", "Reopening Antigravity App…")
+            try:
+                antigravity_app.reopen(desktop)
+            except AccountManagerError:
+                log.warning("Antigravity switch could not reopen the app")
+                if not manual or result is None:
+                    raise
+                result = Rotation(result.email, True, result.continued, reopen_failed=True)
+    assert result is not None
+    log.info(
+        "Antigravity switch completed manual=%s elapsed_ms=%.0f",
+        manual,
+        (monotonic() - started) * 1000,
+    )
+    return result
 
 
 async def rotate(executable: Path, group: str, desktop: Path | None = None) -> Rotation:
@@ -424,12 +473,24 @@ async def refresh_quota(
         return QuotaRefresh(email, await _quota(executable, email, group))
 
 
-async def switch_saved(executable: Path, group: str, target: str, desktop: Path | None) -> Rotation:
-    with _locked():
-        current = _current()
-        if current.email == target:
-            return Rotation(current.email, False)
-        return await _switch(executable, current, group, desktop, target)
+async def switch_saved(
+    executable: Path,
+    group: str,
+    target: str,
+    desktop: Path | None,
+    *,
+    progress: Callable[[str], None] | None = None,
+) -> Rotation:
+    try:
+        async with _locked().wait(timeout=10):
+            current = _current()
+            if current.email == target:
+                log.info("Antigravity manual switch: destination already active")
+                return Rotation(current.email, False)
+            return await _switch(executable, current, group, desktop, target, progress=progress)
+    except Exception as error:
+        log.warning("Antigravity manual switch failed error=%s", type(error).__name__)
+        raise
 
 
 async def _continue_interrupted(
