@@ -348,6 +348,12 @@ async def _antigravity_plan(db: aiosqlite.Connection) -> None:
         await db.execute("ALTER TABLE antigravity_profiles ADD COLUMN plan TEXT")
 
 
+async def _antigravity_detected_plan(db: aiosqlite.Connection) -> None:
+    columns = await (await db.execute("PRAGMA table_info(antigravity_profiles)")).fetchall()
+    if not any(column[1] == "detected_plan" for column in columns):
+        await db.execute("ALTER TABLE antigravity_profiles ADD COLUMN detected_plan TEXT")
+
+
 MIGRATIONS: list[Migration] = [
     Migration(1, "initial application schema", _initial_schema),
     Migration(2, "durable automatic continuation attempts", _create_continuation_attempts),
@@ -369,6 +375,7 @@ MIGRATIONS: list[Migration] = [
     ),
     Migration(15, "remember Codex account email for sign-in recovery", _profile_email),
     Migration(16, "remember user-selected Antigravity plan labels", _antigravity_plan),
+    Migration(17, "remember Antigravity plans reported by the CLI", _antigravity_detected_plan),
 ]
 
 TARGET_VERSION = MIGRATIONS[-1].version

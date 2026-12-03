@@ -83,6 +83,27 @@ ANTIGRAVITY_PLANS = {
     "enterprise": "Gemini Enterprise",
 }
 
+_REPORTED_PLANS = {
+    "free": "free",
+    "plus": "plus",
+    "pro": "pro",
+    "pro (paid)": "pro",
+    "pro trial": "pro_trial",
+    "pro (trial)": "pro_trial",
+    "ultra": "ultra",
+    "ultra 5x": "ultra_5x",
+    "ultra 20x": "ultra_20x",
+    "enterprise": "enterprise",
+    "gemini enterprise": "enterprise",
+}
+
+
+def _reported_plan(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 80:
+        return None
+    name = value.strip().casefold().replace("×", "x").replace("_", " ").replace("-", " ")
+    return _REPORTED_PLANS.get(" ".join(name.split()).removeprefix("google ai "))
+
 
 @dataclass(frozen=True)
 class AntigravityProfile:
@@ -93,6 +114,11 @@ class AntigravityProfile:
     quota: tuple[QuotaBucket, ...]
     has_signin: bool = False
     plan: str | None = None
+    detected_plan: str | None = None
+
+    @property
+    def display_plan(self) -> str | None:
+        return self.plan or self.detected_plan
 
 
 class AntigravityProfiles:
@@ -102,7 +128,8 @@ class AntigravityProfiles:
         async with connect() as db:
             rows = await (
                 await db.execute(
-                    "SELECT email, alias, preferred, observed_at, quota, saved_signin IS NOT NULL, plan "
+                    "SELECT email, alias, preferred, observed_at, quota, "
+                    "saved_signin IS NOT NULL, plan, detected_plan "
                     "FROM antigravity_profiles ORDER BY preferred DESC, alias COLLATE NOCASE, email"
                 )
             ).fetchall()
@@ -115,8 +142,9 @@ class AntigravityProfiles:
                 parse_buckets(json.loads(quota or "{}")),
                 bool(has_signin),
                 plan if plan in ANTIGRAVITY_PLANS else None,
+                detected if detected in ANTIGRAVITY_PLANS else None,
             )
-            for email, alias, preferred, observed, quota, has_signin, plan in rows
+            for email, alias, preferred, observed, quota, has_signin, plan, detected in rows
         ]
 
     async def save(
@@ -179,12 +207,13 @@ class AntigravityProfiles:
 def record_statusline(
     payload: object, *, expected_signin: bytes | None = None, refreshed_signin: bytes | None = None
 ) -> bool:
-    """Accept quota from a known email, retaining only the documented quota fields."""
+    """Accept quota and a known plan label from a saved email."""
     if not isinstance(payload, dict) or payload.get("product") != "antigravity":
         return False
     email = normalize_email(payload.get("email"))
     quota = parse_buckets(payload.get("quota"))
-    if email is None or not quota or not paths.db_path.is_file():
+    plan = _reported_plan(payload.get("plan_tier"))
+    if email is None or (not quota and not plan) or not paths.db_path.is_file():
         return False
     observed = int(time.time())
     data = json.dumps(
@@ -201,25 +230,43 @@ def record_statusline(
     )
     with closing(sqlite3.connect(paths.db_path.as_uri() + "?mode=rw", uri=True, timeout=0.5)) as db:
         row = db.execute(
-            "SELECT observed_at, quota, saved_signin FROM antigravity_profiles WHERE email = ?",
+            "SELECT observed_at, quota, saved_signin, detected_plan "
+            "FROM antigravity_profiles WHERE email = ?",
             (email,),
         ).fetchone()
         if row is None or (expected_signin is not None and row[2] != expected_signin):
             return False
         # Status-line events can arrive many times per second. Keep a short heartbeat.
-        if (
+        recent_duplicate = (
             expected_signin is None
             and row[1] == data
             and row[0] is not None
             and row[0] > observed - 15
-        ):
-            return True
-        updated = db.execute(
-            "UPDATE antigravity_profiles SET observed_at = ?, quota = ?, "
-            "saved_signin = COALESCE(?, saved_signin) WHERE email = ? "
-            "AND (observed_at IS NULL OR observed_at <= ?) AND (? IS NULL OR saved_signin = ?)",
-            (observed, data, refreshed_signin, email, observed, expected_signin, expected_signin),
         )
+        if quota and not recent_duplicate:
+            updated = db.execute(
+                "UPDATE antigravity_profiles SET observed_at = ?, quota = ?, "
+                "saved_signin = COALESCE(?, saved_signin), "
+                "detected_plan = COALESCE(?, detected_plan) WHERE email = ? "
+                "AND (observed_at IS NULL OR observed_at <= ?) AND (? IS NULL OR saved_signin = ?)",
+                (
+                    observed,
+                    data,
+                    refreshed_signin,
+                    plan,
+                    email,
+                    observed,
+                    expected_signin,
+                    expected_signin,
+                ),
+            )
+        elif plan is not None and plan != row[3]:
+            updated = db.execute(
+                "UPDATE antigravity_profiles SET detected_plan = ? WHERE email = ?",
+                (plan, email),
+            )
+        else:
+            return True
         db.commit()
     return updated.rowcount == 1
 
@@ -231,7 +278,7 @@ def statusline_command(stdin: BinaryIO, stdout: TextIO) -> None:
     except (ValueError, RecursionError, OSError, sqlite3.Error):
         saved = False
     stdout.write(
-        "QuotaCrew: quota synced\n"
+        "QuotaCrew: account synced\n"
         if saved
-        else "QuotaCrew: waiting for a saved account and quota\n"
+        else "QuotaCrew: waiting for a saved account and quota or plan\n"
     )

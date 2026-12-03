@@ -46,6 +46,27 @@ async def test_migrate_is_idempotent(tmp_paths):
     assert await migrate() == TARGET_VERSION
 
 
+async def test_antigravity_plan_detection_migration_preserves_manual_label(tmp_paths, monkeypatch):
+    from contextlib import closing
+
+    from codex_account_manager.storage import migrations
+
+    with monkeypatch.context() as previous:
+        previous.setattr(migrations, "MIGRATIONS", migrations.MIGRATIONS[:16])
+        previous.setattr(migrations, "TARGET_VERSION", 16)
+        assert await migrate() == 16
+    with closing(sqlite3.connect(tmp_paths.db_path)) as db, db:
+        db.execute(
+            "INSERT INTO antigravity_profiles (email, alias, saved_signin, plan) VALUES (?, ?, ?, ?)",
+            ("backup@example.test", "Backup", b"sign-in-fixture", "ultra_5x"),
+        )
+    assert await migrate() == TARGET_VERSION
+    with closing(sqlite3.connect(tmp_paths.db_path)) as db:
+        assert db.execute(
+            "SELECT saved_signin, plan, detected_plan FROM antigravity_profiles"
+        ).fetchone() == (b"sign-in-fixture", "ultra_5x", None)
+
+
 async def test_observed_work_migration_accepts_earlier_local_schema(tmp_paths):
     await migrate()
     with sqlite3.connect(tmp_paths.db_path) as con:

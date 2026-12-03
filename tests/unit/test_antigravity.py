@@ -89,11 +89,33 @@ def test_buckets_distinguish_zero_unknown_and_disabled():
     assert buckets[2].fraction == 0
 
 
+async def test_reported_plan_respects_account_identity_manual_plan_and_quota_timestamp(migrated_db):
+    store = AntigravityProfiles()
+    await store.save("a@example.test", "Personal", plan="ultra_5x")
+    await store.save("b@example.test", "Other")
+    payload = status("A@example.test")
+    assert record_statusline(payload)
+    original = next(p for p in await store.list() if p.email == "a@example.test")
+    assert record_statusline({**payload, "plan_tier": "Pro"})
+    assert record_statusline({**payload, "quota": {}, "plan_tier": "Google AI Ultra 20×"})
+    assert not record_statusline({**payload, "email": "unknown@example.test", "plan_tier": "Plus"})
+    assert record_statusline({**payload, "plan_tier": "unrecognized private value"})
+    accounts = {p.email: p for p in await store.list()}
+    profile = accounts["a@example.test"]
+    assert profile.plan == profile.display_plan == "ultra_5x"
+    assert profile.detected_plan == "ultra_20x"
+    assert profile.observed_at == original.observed_at and profile.quota == original.quota
+    assert accounts["b@example.test"].display_plan is None
+    await store.save(profile.email, profile.alias, plan="", existing=True)
+    profile = next(p for p in await store.list() if p.email == original.email)
+    assert profile.plan is None and profile.display_plan == "ultra_20x"
+
+
 @pytest.mark.parametrize("raw", [b"broken json", b"[1, 2]", b" " * (MAX_STATUS_BYTES + 1)])
 def test_bad_callback_payload_is_ignored(raw):
     output = StringIO()
     statusline_command(BytesIO(raw), output)
-    assert output.getvalue() == "QuotaCrew: waiting for a saved account and quota\n"
+    assert output.getvalue() == "QuotaCrew: waiting for a saved account and quota or plan\n"
 
 
 async def test_cli_process_saves_snapshot_through_stdin(migrated_db):
@@ -128,15 +150,16 @@ async def test_cli_process_saves_snapshot_through_stdin(migrated_db):
         isolated.commit()
     result = subprocess.run(
         [sys.executable, "-m", "codex_account_manager.cli.entrypoint", "antigravity-status"],
-        input=json.dumps(status("a@example.test")),
+        input=json.dumps({**status("a@example.test"), "plan_tier": "Pro"}),
         env=env,
         capture_output=True,
         text=True,
         timeout=8,
         check=True,
     )
-    assert result.stdout.strip() == "QuotaCrew: quota synced"
+    assert result.stdout.strip() == "QuotaCrew: account synced"
     with closing(sqlite3.connect(data / "accounts.db")) as db:
+        assert db.execute("SELECT detected_plan FROM antigravity_profiles").fetchone() == ("pro",)
         assert (
             json.loads(db.execute("SELECT quota FROM antigravity_profiles").fetchone()[0])[
                 "gemini-weekly"
@@ -160,7 +183,7 @@ async def test_manual_switch_and_quota_view(qt_app, migrated_db, monkeypatch):
     with monkeypatch.context() as clock:
         clock.setattr("codex_account_manager.antigravity.time.time", lambda: time_before)
         record_statusline(status("b@example.test", 0.49))
-    record_statusline(status("a@example.test", 0))
+    record_statusline({**status("a@example.test", 0), "plan_tier": "Pro"})
     calls = []
     monkeypatch.setattr(
         ui, "antigravity_executable", lambda: Path("C:/Antigravity/Antigravity.exe")
@@ -214,6 +237,8 @@ async def test_manual_switch_and_quota_view(qt_app, migrated_db, monkeypatch):
         switch.close()
         view.search.setText("personal")
         assert view.accounts.rowCount() == 1
+        assert view.accounts.cellWidget(0, 2).findChild(QLabel).text() == "Google AI Pro"
+        assert "reported by Antigravity CLI" in view.accounts.item(0, 2).toolTip()
         assert view.quotas.cellWidget(0, 2).findChild(QLabel).text() == "0%"
         view.search.setText("missing")
         assert not view.switch.isEnabled()

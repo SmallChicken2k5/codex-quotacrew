@@ -141,7 +141,10 @@ class ProfileDialog(QDialog):
         form.addRow(tr("Google account email"), self.email)
         form.addRow(tr("Display name (optional)"), self.alias)
         self.plan = ComboBox()
-        self.plan.addItem(tr("Unknown plan"), "")
+        automatic = ANTIGRAVITY_PLANS.get(profile.detected_plan or "") if profile else None
+        self.plan.addItem(
+            tr("Automatic · {plan}", plan=automatic) if automatic else tr("Automatic"), ""
+        )
         for code, title in ANTIGRAVITY_PLANS.items():
             self.plan.addItem(title, code)
         self.plan.setCurrentIndex(self.plan.findData(profile.plan or "") if profile else 0)
@@ -796,7 +799,8 @@ class AntigravityView(BaseView):
             (
                 profile.email,
                 profile.alias,
-                profile.plan,
+                profile.display_plan,
+                profile.plan is not None,
                 color if profile.preferred else None,
                 self._sign_in_status(profile),
                 self._observation(profile),
@@ -810,7 +814,9 @@ class AntigravityView(BaseView):
         index = 0
         with QSignalBlocker(self.accounts):
             self.accounts.setRowCount(len(accounts))
-            for row, (email, alias, plan, star, sign_in, updated) in enumerate(display):
+            for row, (email, alias, plan, manual_plan, star, sign_in, updated) in enumerate(
+                display
+            ):
                 item = self._row(
                     self.accounts,
                     row,
@@ -828,11 +834,17 @@ class AntigravityView(BaseView):
                     item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, tr("Preferred account"))
                 if plan and (plan_item := self.accounts.item(row, 2)) is not None:
                     title = ANTIGRAVITY_PLANS[plan]
-                    plan_item.setToolTip(tr("Plan selected in QuotaCrew."))
+                    source = tr(
+                        "Plan selected in QuotaCrew."
+                        if manual_plan
+                        else "Plan reported by Antigravity CLI."
+                    )
+                    plan_item.setToolTip(source)
                     plan_item.setData(Qt.ItemDataRole.AccessibleTextRole, title)
+                    plan_item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, source)
                     badge = label(title, "PlanBadge")
                     badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                    badge.setToolTip(title)
+                    badge.setToolTip(f"{title}\n{source}")
                     badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
                     host = QWidget()
                     host.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -1171,6 +1183,9 @@ class AntigravityView(BaseView):
             copy = QPushButton(tr("Copy command"))
             copy.clicked.connect(lambda: QApplication.clipboard().setText(command))
             root.addWidget(copy)
+            root.addWidget(
+                _text(tr("The plan appears for the signed-in account when the CLI reports it."))
+            )
         else:
             root.addWidget(
                 _text(
