@@ -350,6 +350,63 @@ class AccountService:
             finally:
                 await finish_cleanup(_safe_aclose(adapter))
 
+    async def reset_quota(self, profile_id: str) -> tuple[str, bool]:
+        """Verify the saved owner and redeem through its isolated App Server.
+
+        Persist the request key before sending, so even a restart after uncertain
+        delivery cannot make a retry consume another credit.
+        """
+        with OperationLock(paths.data_dir / "account-operation.lock"):
+            profile = next((p for p in await self.profiles.list() if p.id == profile_id), None)
+            if profile is None:
+                raise ProfileNotFoundError("The saved account no longer exists.")
+            with account_read_lock(profile.codex_home):
+                adapter = self._factory(profile.codex_home)
+                try:
+                    async with asyncio.timeout(ACCOUNT_READ_TIMEOUT):
+                        await adapter.start()
+                        snapshot = await adapter.read_account(include_identity=True)
+                        if (
+                            not profile.identity.owner_key
+                            or not profile.identity.matches(snapshot.identity)
+                            or snapshot.account_id != profile.bound_account_id
+                            or snapshot.account_type != "chatgpt"
+                        ):
+                            raise AccountMismatchError(
+                                "The user and workspace could not be verified. Check Codex or sign in again."
+                            )
+                        owner_hash = sha256(repr(profile.identity.owner_key).encode()).hexdigest()[
+                            :24
+                        ]
+                        attempt = f"quota_reset_request:{profile.id}:{owner_hash}"
+                        settings = SettingsRepository()
+                        key = await settings.get(attempt) or str(uuid4())
+                        await settings.set(attempt, key)
+                        outcome = await adapter.consume_quota_reset(key)
+                        if outcome not in {
+                            "reset",
+                            "alreadyRedeemed",
+                            "nothingToReset",
+                            "noCredit",
+                        }:
+                            raise AppServerError(
+                                "Codex returned an unknown quota reset result. Refresh usage before retrying."
+                            )
+                    await settings.set(attempt, "")
+                    self._last_health.pop(profile.id, None)
+                    try:
+                        async with asyncio.timeout(10):
+                            await adapter.read_account(include_identity=True)
+                    except Exception:
+                        return outcome, False
+                    return outcome, True
+                except TimeoutError as exc:
+                    raise AppServerError(
+                        "Quota reset timed out. Retry to check the same request safely."
+                    ) from exc
+                finally:
+                    await finish_cleanup(_safe_aclose(adapter))
+
     async def health(self, alias: str) -> ProfileHealth:
         profile = await self._require(alias)
         return (await self._health_batch([profile]))[0]

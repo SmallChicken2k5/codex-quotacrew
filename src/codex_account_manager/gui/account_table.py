@@ -106,6 +106,7 @@ def display_health(profile: Profile | ProfileHealth) -> ProfileHealth:
 
 
 class AccountTable(QWidget):
+    reset_quota_requested = Signal(object)
     sort_requested = Signal(tuple)
     auto_switch_requested = Signal(str, bool)
     preference_requested = Signal(str)
@@ -225,7 +226,12 @@ class AccountTable(QWidget):
         self.clear()
         self.header.setVisible(bool(profiles))
         for index, profile in enumerate(profiles):
-            row = AccountRow(profile, self.palette_, show_preference=self._show_preference)
+            row = AccountRow(
+                profile,
+                self.palette_,
+                show_preference=self._show_preference,
+                on_reset=self.reset_quota_requested.emit,
+            )
             row.set_auto_switch_pending(self.pending_auto_switch.get(profile.profile_id))
             row.auto_switch_requested.connect(self.auto_switch_requested.emit)
             if self._show_preference:

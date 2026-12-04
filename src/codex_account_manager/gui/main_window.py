@@ -287,6 +287,14 @@ class MainWindow(QMainWindow):
         button.clicked.connect(lambda: self._navigate(index))
         return button
 
+    def _reset_quota(self, health) -> None:
+        from codex_account_manager.gui.quota_reset import QuotaResetDialog
+
+        dialog = QuotaResetDialog(self, health, self.runner, self.accounts)
+        dialog.finished.connect(lambda _: self.dashboard.refresh())
+        dialog.finished.connect(lambda _: self.accounts_view.refresh())
+        dialog.exec()
+
     def _build_views(self) -> None:
         self.dashboard = DashboardView(self.runner, self.accounts, self._switch)
         self.dashboard.manage_requested.connect(lambda: self.nav.setCurrentRow(1))
@@ -296,6 +304,8 @@ class MainWindow(QMainWindow):
         self.conversations.work_changed.connect(self._work_changed)
         self.conversations.tracking_reset.connect(self._tracking_reset)
         self.accounts_view = AccountsView(self.runner, self.accounts)
+        self.dashboard.account_table.reset_quota_requested.connect(self._reset_quota)
+        self.accounts_view.table.reset_quota_requested.connect(self._reset_quota)
         self.antigravity = AntigravityView(self.runner)
         self.antigravity.refresh()
         self.accounts_view.auto_switch_changed.connect(self.dashboard.set_auto_switch_enabled)

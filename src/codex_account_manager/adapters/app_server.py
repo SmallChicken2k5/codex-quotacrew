@@ -567,6 +567,25 @@ class CodexAppServer:
             identity=identity,
         )
 
+    async def consume_quota_reset(self, idempotency_key: str) -> str:
+        """Redeem once; callers retain the key when delivery is uncertain."""
+        if not idempotency_key.strip():
+            raise ValueError("A quota reset request key is required.")
+        result = await self._request(
+            "account/rateLimitResetCredit/consume", {"idempotencyKey": idempotency_key}
+        )
+        outcome = result.get("outcome")
+        if not isinstance(outcome, str) or outcome not in {
+            "reset",
+            "alreadyRedeemed",
+            "nothingToReset",
+            "noCredit",
+        }:
+            raise AppServerError(
+                "Codex returned an unknown quota reset result. Refresh usage before retrying."
+            )
+        return outcome
+
     async def _session_identity(self) -> AccountIdentity:
         self._session_unsupported = False
         try:

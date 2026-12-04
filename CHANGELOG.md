@@ -1,5 +1,10 @@
 # Changelog
 
+## Fork — 2026-12-04
+
+- Redeem a Codex usage reset credit directly from the reset-credit details on Overview or My accounts, with account confirmation and asynchronous progress.
+- Verify the saved account owner before redemption, refresh usage afterward, and preserve the idempotency key across retries and application restarts.
+
 ## 0.5.1 (2026-11-24)
 
 - Improved Desktop chat continuation after manual and quota-triggered account switches, including retry notices and running-job counts.

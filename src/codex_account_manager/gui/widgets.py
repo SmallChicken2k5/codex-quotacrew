@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from datetime import datetime
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
@@ -255,6 +256,7 @@ class UsageBar(QWidget):
 
 
 class AccountRow(QFrame):
+    reset_quota_requested = Signal(object)
     switch_requested = Signal(str)
     sign_in_requested = Signal()
     refresh_requested = Signal()
@@ -263,13 +265,19 @@ class AccountRow(QFrame):
     preference_requested = Signal(str)
 
     def __init__(
-        self, health: ProfileHealth, palette: Palette = DARK, *, show_preference: bool = False
+        self,
+        health: ProfileHealth,
+        palette: Palette = DARK,
+        *,
+        show_preference: bool = False,
+        on_reset: Callable[[ProfileHealth], None] | None = None,
     ):
         super().__init__()
         self.setObjectName("AccountRow")
         self.setProperty("active", "true" if health.is_active else "false")
         self.alias = health.alias
         self.profile_id = health.profile_id
+        self._request_reset = on_reset or self.reset_quota_requested.emit
         self._auto_switch_enabled = health.auto_switch_enabled
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setMinimumHeight(88)
@@ -554,13 +562,17 @@ class AccountRow(QFrame):
         )
 
     def _show_reset_credits(self, health: ProfileHealth) -> None:
-        self.show_reset_credits(self, health)
+        # Monitoring can replace this row while the modal dialog is open.
+        # Retain the table's callback and parent the dialog to the stable window.
+        request_reset = self._request_reset
+        if self.show_reset_credits(self.window(), health):
+            request_reset(health)
 
     @staticmethod
-    def show_reset_credits(parent: QWidget, health: ProfileHealth) -> None:
+    def show_reset_credits(parent: QWidget, health: ProfileHealth) -> bool:
         credits = health.reset_credits
         if credits is None:
-            return
+            return False
 
         dialog = QDialog(parent)
         dialog.setWindowTitle(tr("Usage reset credits"))
@@ -689,7 +701,7 @@ class AccountRow(QFrame):
 
         footer = QLabel(
             tr(
-                "To redeem a credit, open the matching account in Codex and review its usage settings. Times use your local timezone."
+                "Reset quota uses one available credit for this account. Codex selects the credit. Times use your local timezone."
             )
         )
         footer.setObjectName("Caption")
@@ -697,8 +709,18 @@ class AccountRow(QFrame):
         outer.addWidget(footer)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        reset = buttons.addButton(tr("Reset quota…"), QDialogButtonBox.ButtonRole.ActionRole)
+        reset.setAutoDefault(False)
+        reset.setEnabled(
+            credits.available_count > 0
+            and health.account_match is True
+            and health.auth_present
+            and not health.stale
+            and not health.reauth_required
+        )
+        reset.clicked.connect(dialog.accept)
         buttons.button(QDialogButtonBox.StandardButton.Close).setText(tr("Close"))
         buttons.rejected.connect(dialog.reject)
         outer.addSpacing(16)
         outer.addWidget(buttons, 0, Qt.AlignmentFlag.AlignRight)
-        dialog.exec()
+        return dialog.exec() == QDialog.DialogCode.Accepted

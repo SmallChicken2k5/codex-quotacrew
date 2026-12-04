@@ -57,6 +57,8 @@ When a usage limit interrupts a task, finding an available account and returning
 
 The plan badge can also show the subscription-period date recorded at sign-in when matching metadata is available. Hover over it for the last check and source; this is not a confirmed renewal or cancellation date.
 
+To redeem an earned Codex reset credit, click an account's **reset credits** badge on Overview or My accounts, choose **Reset quota…**, then confirm **Reset quota**. Codex selects the next available credit for that saved account. QuotaCrew verifies its owner and refreshes usage afterward; an uncertain request can be retried safely, including after restarting QuotaCrew.
+
 <p align="center"><img src="docs/images/section-divider.png" width="500" alt="" /></p>
 
 ## Get started
