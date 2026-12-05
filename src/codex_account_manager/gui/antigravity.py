@@ -366,7 +366,8 @@ class AntigravityView(BaseView):
         self.quota_timer.setInterval(60_000)
         self.quota_timer.timeout.connect(self._poll_quota)
         self.backup_quota_timer = QTimer(self)
-        self.backup_quota_timer.setInterval(5000)
+        # Leave a backup slot between active polls even at the shortest interval.
+        self.backup_quota_timer.setInterval(20_000)
         self.backup_quota_timer.timeout.connect(self._poll_backup_quota)
         self.interruption_timer = QTimer(self)
         self.interruption_timer.setInterval(5000)
@@ -439,14 +440,17 @@ class AntigravityView(BaseView):
         if self._rotation_busy or self._confirming_switch or not self._monitoring_enabled:
             return
         now = monotonic()
-        for profile in self._profiles:
-            if (
-                profile.has_signin
-                and profile.email != self._active_email
-                and self._backup_due.get(profile.email, 0) <= now
-            ):
-                self._refresh_backup_quota(profile.email, automatic=True)
-                return
+        due = min(
+            (
+                profile.email
+                for profile in self._profiles
+                if profile.has_signin and profile.email != self._active_email
+            ),
+            key=lambda email: self._backup_due.get(email, 0),
+            default=None,
+        )
+        if due is not None and self._backup_due.get(due, 0) <= now:
+            self._refresh_backup_quota(due, automatic=True)
 
     @property
     def rotation_busy(self) -> bool:

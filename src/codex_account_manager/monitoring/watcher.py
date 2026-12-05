@@ -64,7 +64,7 @@ class Watcher:
             signal()
 
     async def poll_once(
-        self, *, allow_switch: bool = True, track_work: bool = True
+        self, *, allow_switch: bool = True, track_work: bool = True, background: bool = False
     ) -> list[ProfileHealth]:
         """One structured poll. Returns health for all profiles."""
         if self._load_policy:
@@ -84,7 +84,11 @@ class Watcher:
                 )
             except ValueError:
                 self.policy = resolve_policy(SwitchPolicyKind.MANUAL)
-        health = await self.accounts.all_health()
+        health = (
+            await self.accounts.all_health(background=True)
+            if background
+            else await self.accounts.all_health()
+        )
         bus.publish("health.updated", count=len(health), health=health)
         owner_key = None
         observed = False
@@ -238,12 +242,15 @@ class Watcher:
 
         unsubscribe = bus.subscribe("monitor.settings_changed", settings_changed)
         unsubscribe_refresh = bus.subscribe("monitor.refresh_requested", refresh_requested)
+        was_enabled: bool | None = None
+        initial_health_pending = True
         try:
             while not self._stop.is_set():
                 self._wake.clear()
                 started = time.monotonic()
                 retry_delay = None
-                enabled = False
+                enabled = was_enabled is not False
+                requested = False
                 warmup_delay = None
                 try:
                     from codex_account_manager.storage.repositories import SettingsRepository
@@ -253,13 +260,19 @@ class Watcher:
                     bus.publish("monitor.status", enabled=enabled)
                     requested = self._manual_refresh
                     self._manual_refresh = False
-                    if not enabled:
+                    if not enabled and was_enabled is not False:
                         self.continuity._turn_baselines.clear()
                         await self.continuity.automation.stop(clear_pending=True)
+                    was_enabled = enabled
                     now = datetime.now()
-                    health = await self.poll_once(
-                        allow_switch=enabled, track_work=enabled or requested
-                    )
+                    health = []
+                    if enabled or requested or initial_health_pending:
+                        health = await self.poll_once(
+                            allow_switch=enabled,
+                            track_work=enabled or requested,
+                            background=not requested,
+                        )
+                        initial_health_pending = False
                     warmup_mode = settings.get("warmup_mode", "off")
                     continuations = self.continuity.automation
                     # Recovery queues its worker before it acquires the account lock.
@@ -275,18 +288,22 @@ class Watcher:
                             settings.get("warmup_times", ""), datetime.now()
                         )
                 except OperationBusyError:
+                    if requested:
+                        self._manual_refresh = True
                     retry_delay = 2.0
                     log.debug("Account refresh deferred until the current operation completes.")
                 except Exception:
                     log.exception("Watcher poll failed.")
                 try:
-                    next_poll = max(1.0, self.poll_seconds - (time.monotonic() - started))
+                    next_poll = max(10.0, self.poll_seconds - (time.monotonic() - started))
                     if warmup_delay is not None:
                         next_poll = min(next_poll, warmup_delay)
-                    await asyncio.wait_for(
-                        self._wake.wait(),
-                        timeout=(retry_delay if retry_delay is not None else next_poll),
-                    )
+                    if retry_delay is not None:
+                        await asyncio.wait_for(self._wake.wait(), timeout=retry_delay)
+                    elif enabled:
+                        await asyncio.wait_for(self._wake.wait(), timeout=next_poll)
+                    else:
+                        await self._wake.wait()
                 except TimeoutError:
                     pass
         finally:

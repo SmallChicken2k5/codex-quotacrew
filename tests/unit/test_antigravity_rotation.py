@@ -37,6 +37,7 @@ def _signin(email: str) -> rotation.SignIn:
 def _report(weekly: float, five_hour: float) -> dict:
     return {
         "status": "SUCCESS",
+        "num_turns": 0,
         "command": {
             "name": "usage",
             "data": {
@@ -340,6 +341,32 @@ async def test_refresh_active_quota_never_activates_a_different_signin(
     with pytest.raises(rotation.RotationError, match="account changed"):
         await rotation.refresh_quota(agy, "gemini", expected_email="other@example.test")
     probe.assert_awaited_once_with(agy, first.email, "gemini")
+    assert active[0] == first and writes == []
+
+
+async def test_active_quota_uses_temporary_home_without_replacing_the_windows_signin(
+    migrated_db, accounts, monkeypatch, tmp_path
+):
+    first, _, active, writes = accounts
+    home = None
+
+    async def communicate():
+        return json.dumps(_report(0.5, 0.5)).encode(), None
+
+    async def start(*args, cwd, env, **kwargs):
+        nonlocal home
+        home = Path(cwd)
+        assert env["USERPROFILE"] == env["HOME"] == cwd
+        assert home.is_dir()
+        assert args[1:] == rotation._PRINT_USAGE_ARGS
+        return SimpleNamespace(returncode=0, communicate=communicate)
+
+    monkeypatch.setattr(rotation, "_cli_env", lambda: {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"})
+    monkeypatch.setattr(rotation.asyncio, "create_subprocess_exec", start)
+    assert await rotation.refresh_quota(tmp_path / "agy.exe", "gemini") == rotation.QuotaRefresh(
+        first.email, True
+    )
+    assert home is not None and not home.exists()
     assert active[0] == first and writes == []
 
 

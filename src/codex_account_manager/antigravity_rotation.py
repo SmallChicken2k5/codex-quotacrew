@@ -14,6 +14,7 @@ from ctypes import wintypes
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
 
 import psutil
@@ -278,22 +279,29 @@ async def _quota(executable: Path, email: str, group: str) -> bool | None:
     if _current().email != email:
         raise RotationError("The Antigravity account changed before the quota check.")
     try:
-        process = await asyncio.create_subprocess_exec(
-            str(executable),
-            *_PRINT_USAGE_ARGS,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            env=_cli_env(),
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        try:
-            async with asyncio.timeout(35):
-                stdout, _ = await process.communicate()
-        finally:
-            if process.returncode is None:
-                process.kill()
-                await process.communicate()
+        # Windows Credential Manager is per user. Isolating the CLI home and
+        # working directory keeps quota reads from loading interactive MCP and plugins.
+        with TemporaryDirectory(prefix="quotacrew-agy-usage-") as directory:
+            process = await asyncio.create_subprocess_exec(
+                str(executable),
+                *_PRINT_USAGE_ARGS,
+                cwd=directory,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env={**_cli_env(), "USERPROFILE": directory, "HOME": directory},
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            try:
+                async with asyncio.timeout(35):
+                    stdout, _ = await process.communicate()
+            finally:
+                if process.returncode is None:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                    await process.communicate()
     except TimeoutError:
         log.info("Antigravity quota verification timed out")
         raise RotationError("Antigravity quota check could not complete.") from None
@@ -304,10 +312,11 @@ async def _quota(executable: Path, email: str, group: str) -> bool | None:
     if process.returncode:
         raise RotationError("agy could not read quota for the signed-in account.")
     try:
-        raw = _usage_buckets(json.loads(stdout))
+        report = json.loads(stdout)
+        raw = _usage_buckets(report)
     except (ValueError, RecursionError):
         raise RotationError("agy returned an unreadable quota report.") from None
-    if not parse_buckets(raw):
+    if report.get("num_turns") != 0 or not parse_buckets(raw):
         raise RotationError("agy did not return any usable Antigravity quota windows.")
     await asyncio.to_thread(
         record_statusline, {"product": "antigravity", "email": email, "quota": raw}

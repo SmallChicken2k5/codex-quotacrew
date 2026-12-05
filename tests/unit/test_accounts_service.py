@@ -1,6 +1,9 @@
 import asyncio
 import subprocess
 import sys
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -475,6 +478,54 @@ async def test_concurrent_health_refreshes_share_one_query_and_survive_cancel(mi
     await asyncio.gather(first, return_exceptions=True)
     assert await second == [] and calls == ["health"]
     assert await service.all_health() == [] and calls == ["health", "health"]
+
+
+async def test_background_health_reuses_backups_until_reset_or_signin_change(
+    migrated_db, monkeypatch
+):
+    from codex_account_manager.accounts import service as module
+
+    tick = 0.0
+    monkeypatch.setattr(module, "monotonic", lambda: tick)
+    calls = []
+    shared = str(migrated_db.shared_codex_home)
+    now = int(datetime.now(UTC).timestamp())
+
+    class Server(FakeAppServer):
+        async def read_account(self, *, include_identity=False):
+            snapshot = await super().read_account(include_identity=include_identity)
+            return replace(snapshot, primary_resets_at=now + 90)
+
+    def factory(home):
+        calls.append(home)
+        owner = "current" if home == shared else "backup"
+        return Server(account_id=owner, identity=_identity(owner))
+
+    service = AccountService(app_server_factory=factory)
+    current = await service.create_profile("Current")
+    backup = await service.create_profile("Backup")
+    for profile, owner in ((current, "current"), (backup, "backup")):
+        await service.profiles.bind_account(profile.id, owner, user_id="test-user")
+        service.credentials.profile_auth_path(profile.codex_home).write_bytes(account_auth(owner))
+
+    first = {row.alias: row for row in await service.all_health(background=True)}
+    assert calls == [shared, backup.codex_home]
+    tick = 60
+    again = {row.alias: row for row in await service.all_health(background=True)}
+    assert calls[2:] == [shared]
+    assert again["Backup"].last_checked_at == first["Backup"].last_checked_at
+    assert again["Current"].is_active and not again["Backup"].is_active
+
+    tick = 100
+    await service.all_health(background=True)
+    assert calls[3:] == [shared, backup.codex_home]
+
+    with service.credentials.profile_session(backup.codex_home):
+        (Path(backup.codex_home) / "auth.json").write_bytes(account_auth("backup-new"))
+    await service.all_health(background=True)
+    assert calls[5:] == [shared, backup.codex_home]
+    await service.all_health()
+    assert calls[7:] == [shared, backup.codex_home]
 
 
 async def test_stalled_profile_times_out_without_hiding_healthy_profile(migrated_db, monkeypatch):

@@ -55,7 +55,7 @@ class _StubAccounts:
     def __init__(self, health):
         self._health = health
 
-    async def all_health(self):
+    async def all_health(self, *, background=False):
         return self._health
 
 
@@ -515,7 +515,7 @@ async def test_settings_event_wakes_monitor_without_waiting_old_interval(migrate
     seen = asyncio.Queue()
 
     class Accounts:
-        async def all_health(self):
+        async def all_health(self, *, background=False):
             seen.put_nowait(True)
             return []
 
@@ -709,14 +709,29 @@ async def test_paused_monitor_refreshes_health_without_switching_or_tracking(mig
         async with asyncio.timeout(2):
             while not watcher.poll_once.called:
                 await asyncio.sleep(0.01)
-        watcher.poll_once.assert_awaited_once_with(allow_switch=False, track_work=False)
+        watcher.poll_once.assert_awaited_once_with(
+            allow_switch=False, track_work=False, background=True
+        )
+        watcher.poll_once.reset_mock()
+        bus.publish("monitor.settings_changed")
+        await asyncio.sleep(0.05)
+        watcher.poll_once.assert_not_awaited()
+        bus.publish("monitor.refresh_requested")
+        async with asyncio.timeout(2):
+            while not watcher.poll_once.called:
+                await asyncio.sleep(0.01)
+        watcher.poll_once.assert_awaited_once_with(
+            allow_switch=False, track_work=True, background=False
+        )
         watcher.poll_once.reset_mock()
         await SettingsRepository().set("monitor_enabled", "true")
         bus.publish("monitor.settings_changed")
         async with asyncio.timeout(2):
             while not watcher.poll_once.called:
                 await asyncio.sleep(0.01)
-        watcher.poll_once.assert_awaited_once_with(allow_switch=True, track_work=True)
+        watcher.poll_once.assert_awaited_once_with(
+            allow_switch=True, track_work=True, background=True
+        )
     finally:
         watcher.stop()
         await task

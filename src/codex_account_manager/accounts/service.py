@@ -17,6 +17,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
 from codex_account_manager.adapters.app_server import CodexAppServer
@@ -55,7 +56,8 @@ AppServerFactory = Callable[[str], AppServerAdapter]
 
 _PROFILE_CONFIG = 'cli_auth_credentials_store = "file"\n'
 #: Upper bound on concurrent App Server reads to keep the machine responsive.
-_MAX_CONCURRENT_READS = 4
+_MAX_CONCURRENT_READS = 2
+_BACKUP_REFRESH_SECONDS = 300
 ACCOUNT_READ_TIMEOUT = 45.0
 _DUPLICATE_ALIAS = "A profile with this name already exists."
 
@@ -95,7 +97,9 @@ class AccountService:
         self._factory = app_server_factory or _default_factory
         self.credentials = credential_store or FileCredentialStore()
         self._last_health: dict[str, tuple[tuple[str, str, str] | None, ProfileHealth]] = {}
+        self._backup_health: dict[str, tuple[str, float, ProfileHealth]] = {}
         self._health_task: asyncio.Task[list[ProfileHealth]] | None = None
+        self._health_task_background = False
 
     async def list_profiles(self) -> list[Profile]:
         return await self.profiles.list()
@@ -411,18 +415,35 @@ class AccountService:
         profile = await self._require(alias)
         return (await self._health_batch([profile]))[0]
 
-    async def all_health(self) -> list[ProfileHealth]:
+    async def all_health(self, *, background: bool = False) -> list[ProfileHealth]:
+        while (
+            not background
+            and self._health_task_background
+            and self._health_task is not None
+            and not self._health_task.done()
+        ):
+            await asyncio.shield(self._health_task)
         if self._health_task is None or self._health_task.done():
-            self._health_task = asyncio.create_task(self._all_health())
+            self._health_task_background = background
+            self._health_task = asyncio.create_task(
+                self._all_health(background=True) if background else self._all_health()
+            )
         return list(await asyncio.shield(self._health_task))
 
-    async def _all_health(self) -> list[ProfileHealth]:
+    async def _all_health(self, *, background: bool = False) -> list[ProfileHealth]:
         profiles = await self.profiles.list()
         profile_ids = {p.id for p in profiles}
         self._last_health = {
             key: value for key, value in self._last_health.items() if key in profile_ids
         }
-        health = await self._health_batch(profiles)
+        self._backup_health = {
+            key: value for key, value in self._backup_health.items() if key in profile_ids
+        }
+        health = (
+            await self._health_batch(profiles, background=True)
+            if background
+            else await self._health_batch(profiles)
+        )
         if not health:
             return health
         # Quota reads can outlast a change made in My accounts.
@@ -433,7 +454,9 @@ class AccountService:
             if item.profile_id in pool
         ]
 
-    async def _health_batch(self, profiles: list[Profile]) -> list[ProfileHealth]:
+    async def _health_batch(
+        self, profiles: list[Profile], *, background: bool = False
+    ) -> list[ProfileHealth]:
         if not profiles:
             return []
         try:
@@ -493,12 +516,47 @@ class AccountService:
                             ),
                             active_identity=active_identity,
                         )
-                    return await self._health_for(
+                    is_active = profile.identity.matches(active_identity)
+                    credential = (
+                        self._credential_fingerprint(profile)
+                        if background and not is_active and profile.identity.owner_key is not None
+                        else None
+                    )
+                    cached = self._backup_health.pop(profile.id, None)
+                    if background and cached is not None:
+                        saved_credential, due, previous = cached
+                        if (
+                            credential == saved_credential
+                            and profile.identity.matches(previous.identity)
+                            and monotonic() < due
+                        ):
+                            self._backup_health[profile.id] = cached
+                            return replace(previous, alias=profile.alias)
+                    result = await self._health_for(
                         profile,
                         active_identity=active_identity,
                         active_snapshot=active,
                         allow_refresh=allow_refresh,
                     )
+                    if (
+                        not result.is_active
+                        and result.account_match is True
+                        and not result.stale
+                        and credential not in (None, "missing")
+                        and credential == self._credential_fingerprint(profile)
+                    ):
+                        # Recheck a saved account at the next quota reset if it comes first.
+                        now = datetime.now(UTC).timestamp()
+                        delay = min(
+                            (
+                                reset - now
+                                for reset in (result.primary_resets_at, result.secondary_resets_at)
+                                if reset is not None and now < reset < now + _BACKUP_REFRESH_SECONDS
+                            ),
+                            default=_BACKUP_REFRESH_SECONDS,
+                        )
+                        self._backup_health[profile.id] = (credential, monotonic() + delay, result)
+                    return result
                 except Exception as exc:
                     return self._failed_health(profile, exc, active_identity=active_identity)
 
