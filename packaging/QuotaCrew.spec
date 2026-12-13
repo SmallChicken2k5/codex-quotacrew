@@ -62,6 +62,11 @@ _common = dict(
 )
 
 gui_a = Analysis(["../src/codex_account_manager/gui/tray_main.py"], **_common)
+gui_a.datas.extend(
+    (f"codex_account_manager/platform/ide_guard/{item.name}", str(item), "DATA")
+    for item in (_root / "src/codex_account_manager/platform/ide_guard").iterdir()
+    if item.name in {"extension.js", "package.json", "extension.vsixmanifest"}
+)
 gui_a.binaries = [item for item in gui_a.binaries if Path(item[0]).name != "opengl32sw.dll"]
 gui_pyz = PYZ(gui_a.pure)
 gui_manifest = minidom.parseString(create_application_manifest())

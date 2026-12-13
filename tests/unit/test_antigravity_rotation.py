@@ -158,6 +158,7 @@ async def test_desktop_quota_failover_continues_original_turn_at_most_once(
     await rotation.capture_signin()
     active[0] = first
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+    monkeypatch.setattr(rotation.antigravity_ide, "running", lambda: False)
     ident = failed_desktop_turn["conversationId"]
     payload = json.dumps(failed_desktop_turn).encode()
     for _ in range(2):
@@ -502,3 +503,176 @@ def test_windows_credential_round_trip_uses_only_temporary_entry(monkeypatch, tm
         assert rotation._current() == first
     finally:
         win32cred.CredDelete(target, win32cred.CRED_TYPE_GENERIC, 0)
+
+
+@pytest.mark.parametrize("layout", ["antigravity", "antigravity-ide"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "ok",
+        "dirty",
+        "busy",
+        "no-backup",
+        "wrong-folder",
+        "quota-left",
+        "rollback",
+        "both",
+        "simultaneous",
+    ],
+)
+async def test_ide_rotation_never_replays(
+    migrated_db, tmp_path, accounts, monkeypatch, failed_desktop_turn, layout, scenario
+):
+    from codex_account_manager import antigravity_monitor as monitor
+
+    ide = rotation.antigravity_ide
+    first, second, active, writes = accounts
+    for signin in [second, first]:
+        active[0] = signin
+        await rotation.capture_signin()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    desktop = tmp_path / "Antigravity.exe" if scenario == "both" else None
+    app = tmp_path / "Antigravity IDE.exe"
+    cli = tmp_path / "agy.exe"
+    folder = tmp_path if scenario != "wrong-folder" else tmp_path / ".gemini"
+    window = ide.Window(app, 7, 1, 22, folder, layout, 8)
+    event = failed_desktop_turn
+    if layout != "antigravity":
+        root = tmp_path / ".gemini/antigravity"
+        import shutil
+
+        shutil.copytree(root, root.with_name(layout))
+        event["transcriptPath"] = event["transcriptPath"].replace("antigravity", layout)
+    turn = parse_stop(event, first.email, tmp_path / ".gemini")
+    assert turn and turn.surface == layout
+    await rotation.remember_turn(turn)
+    if scenario == "simultaneous":
+        from dataclasses import replace
+
+        await rotation.remember_turn(
+            replace(turn, surface="antigravity" if layout != "antigravity" else "antigravity-ide")
+        )
+    monkeypatch.setattr(rotation.antigravity_app, "processes", lambda path: {7: 1})
+    monkeypatch.setattr(ide, "authenticated", lambda _: True)
+    events = []
+
+    async def inspect(_):
+        if scenario == "dirty":
+            raise rotation.AccountManagerError(ide.BUSY)
+        return window
+
+    monkeypatch.setattr(ide, "inspect_window", inspect)
+    monkeypatch.setattr(ide, "close", AsyncMock(side_effect=lambda _: events.append("close")))
+    monkeypatch.setattr(ide, "reopen", lambda _: events.append("open"))
+    monkeypatch.setattr(ide, "verify_reopened", AsyncMock())
+    monkeypatch.setattr(rotation.antigravity_app, "close_for_switch", AsyncMock(return_value=True))
+    monkeypatch.setattr(rotation.antigravity_app, "reopen", lambda _: events.append("app"))
+    monkeypatch.setattr(
+        rotation, "connect_acp", lambda *_args, **_kw: pytest.fail("Unexpected prompt")
+    )
+    if scenario == "busy":
+        monkeypatch.setattr(rotation, "conversations_idle", lambda _: False)
+
+    async def quota(_path, email, group):
+        assert group == "gemini"
+        return scenario == "quota-left" if email == first.email else scenario != "rollback"
+
+    monkeypatch.setattr(rotation, "_quota", quota)
+    probe = rotation._usage_buckets(_report(0 if scenario == "no-backup" else 1, 1))
+    monkeypatch.setattr(monitor, "_fetch_quota", AsyncMock(return_value=(probe, second)))
+
+    async def run():
+        return await rotation.continue_desktop(cli, desktop, first.email, ide=app)
+
+    if scenario in ("ok", "both"):
+        assert await run() == rotation.Rotation(second.email, True)
+        assert events == (["close", "app", "open"] if desktop else ["close", "open"])
+        assert not await rotation.pending_turn(layout, first.email)
+        assert (await run()).switched is False
+        assert writes == [second.email]
+    elif scenario == "rollback":
+        with pytest.raises(rotation.RotationError):
+            await run()
+        assert writes == [second.email, first.email]
+        assert events == ["close", "open"]
+    else:
+        if scenario in ("quota-left", "simultaneous"):
+            assert not (await run()).switched
+        else:
+            with pytest.raises(rotation.AccountManagerError):
+                await run()
+        assert not writes and not events
+
+
+def test_only_allow_exact_managed_hub(monkeypatch, tmp_path):
+    ide = rotation.antigravity_ide
+    app = tmp_path / "Antigravity IDE.exe"
+    window = ide.Window(app, 7, 1, 22, tmp_path, "antigravity", 8)
+    cli = tmp_path / "agy.exe"
+
+    def process(pid):
+        return SimpleNamespace(
+            pid=pid,
+            info={"name": "agy.exe", "exe": str(cli), "username": None},
+            cmdline=lambda: ["agy.exe", "--hub", "--app_data_dir=antigravity"],
+            parents=lambda: [SimpleNamespace(exe=lambda: str(app))],
+        )
+
+    clients = [process(8)]
+    monkeypatch.setattr(rotation.psutil, "process_iter", lambda _: clients)
+    rotation._require_clients_closed(cli, None, window)
+    with pytest.raises(rotation.RotationError, match="CLI"):
+        rotation._require_clients_closed(cli)
+    clients.append(process(9))
+    with pytest.raises(rotation.RotationError, match="CLI"):
+        rotation._require_clients_closed(cli, None, window)
+
+
+def test_ide_opt_in_and_package(tmp_paths, tmp_path):
+    import zipfile
+
+    ide = rotation.antigravity_ide
+    assert not ide.enabled()
+    ide.set_enabled(True)
+    assert ide.enabled()
+    ide.set_enabled(False)
+    assert not ide.enabled()
+    path = tmp_path / "guard.vsix"
+    ide.build_guard(path)
+    with zipfile.ZipFile(path) as bundle:
+        data = json.loads(bundle.read("extension/package.json"))
+        assert data["publisher"] + "." + data["name"] == ide.GUARD
+        assert b"isDirty" in bundle.read("extension/extension.js")
+
+
+async def test_ide_shared_log_cannot_be_replayed_later_by_desktop(
+    failed_desktop_turn, accounts, migrated_db, tmp_path, monkeypatch
+):
+    first, _, _, writes = accounts
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+    monkeypatch.setattr(rotation.antigravity_ide, "running", lambda: True)
+    for _ in range(2):
+        stop_hook(BytesIO(json.dumps(failed_desktop_turn).encode()), StringIO())
+    assert await rotation.pending_turn("antigravity", first.email) is None
+    turn = await rotation.pending_turn("antigravity", first.email, include_ide=True)
+    assert turn is not None and turn.data_dir == "antigravity"
+    assert rotation.desktop_is_idle(turn, tmp_path / ".gemini")
+    monkeypatch.setattr(rotation.antigravity_app, "processes", lambda _: {1: 1})
+    result = await rotation.continue_desktop(
+        tmp_path / "agy.exe", tmp_path / "Antigravity.exe", first.email
+    )
+    assert not result.switched and not writes
+
+
+def test_ide_requires_auth_from_matching_hub(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+    ide = rotation.antigravity_ide
+    window = ide.Window(tmp_path / "Antigravity IDE.exe", 9, 1, 23, tmp_path, "antigravity", 12)
+    log = tmp_path / ".gemini/antigravity/cli.log"
+    log.parent.mkdir(parents=True)
+    assert not ide.authenticated(window)
+    for hub, valid, expected in [(112, "true", False), (12, "false", False), (12, "true", True)]:
+        log.write_text(
+            f"Starting language server process with pid {hub}\n[auth-status] rpc=get_auth_status valid={valid}\n"
+        )
+        assert ide.authenticated(window) is expected

@@ -23,6 +23,7 @@ from codex_account_manager.antigravity import normalize_email, parse_buckets, re
 from codex_account_manager.antigravity_acp import AntigravityACPError, connect_acp, valid_session_id
 from codex_account_manager.antigravity_interruption import (
     InterruptedTurn,
+    conversations_idle,
     desktop_is_idle,
     latest_turn_input,
     model_group,
@@ -36,7 +37,7 @@ from codex_account_manager.core.errors import AccountManagerError
 from codex_account_manager.core.logging import get_logger
 from codex_account_manager.core.operation_lock import ANTIGRAVITY_ROTATION_LOCK, OperationLock
 from codex_account_manager.core.paths import paths
-from codex_account_manager.platform import antigravity_app
+from codex_account_manager.platform import antigravity_app, antigravity_ide
 from codex_account_manager.storage.database import connect
 
 log = get_logger(__name__)
@@ -144,7 +145,9 @@ def _current() -> SignIn:
     return SignIn.from_blob(record["CredentialBlob"])
 
 
-def _require_clients_closed(executable: Path, desktop: Path | None = None) -> None:
+def _require_clients_closed(
+    executable: Path, desktop: Path | None = None, window: antigravity_ide.Window | None = None
+) -> None:
     user = psutil.Process().username().casefold()
     cli_names = {"agy.exe", executable.name.casefold()}
     for process in psutil.process_iter(["name", "exe", "username"]):
@@ -157,6 +160,14 @@ def _require_clients_closed(executable: Path, desktop: Path | None = None) -> No
             desktop is not None
             and path
             and Path(path) in (desktop, desktop.parent / "resources/bin/language_server.exe")
+        ):
+            continue
+        if window is not None and (
+            (path and Path(path) == window.app)
+            or (
+                process.pid == window.hub
+                and antigravity_ide.hub_surface(process, window.app) == window.surface
+            )
         ):
             continue
         if name in cli_names | {"antigravity.exe", "antigravity ide.exe"} or (
@@ -341,7 +352,9 @@ def _remaining(raw: dict, group: str, now: datetime) -> bool | None:
     return True
 
 
-async def _rotate(executable: Path, group: str, desktop: Path | None = None) -> Rotation:
+async def _rotate(
+    executable: Path, group: str, desktop: Path | None = None, *, ide: Path | None = None
+) -> Rotation:
     if group not in {"gemini", "3p"}:
         raise RotationError("Choose the gemini or 3p quota group.")
     current = _current()
@@ -351,7 +364,7 @@ async def _rotate(executable: Path, group: str, desktop: Path | None = None) -> 
     if remaining is None:
         raise RotationError("agy could not establish the remaining quota for the selected group.")
 
-    return await _switch(executable, current, group, desktop)
+    return await _switch(executable, current, group, desktop, ide=ide)
 
 
 async def _switch(
@@ -361,6 +374,7 @@ async def _switch(
     desktop: Path | None,
     target: str | None = None,
     *,
+    ide: Path | None = None,
     before_close: Callable[[], Awaitable[bool]] | None = None,
     continuation: Callable[[str], Awaitable[bool]] | None = None,
     progress: Callable[[str], None] | None = None,
@@ -395,19 +409,59 @@ async def _switch(
     if not candidates:
         raise RotationError("Save an Antigravity sign-in for a destination account first.")
 
-    if desktop is None:
-        _require_clients_closed(executable)
-        reopen = False
-    else:
+    if desktop is not None:
         desktop = desktop.resolve()
+    window = None
+    if ide is not None and antigravity_app.processes(ide):
+        window = await antigravity_ide.inspect_window(ide)
+        if not antigravity_ide.authenticated(window):
+            raise AccountManagerError(antigravity_ide.NOT_READY)
+        _require_clients_closed(executable, desktop, window)
+        # Check saved accounts before disturbing any open window.
+        from codex_account_manager.antigravity_monitor import _fetch_quota
+
+        for destination in candidates:
+            try:
+                buckets, updated = await _fetch_quota(executable, destination)
+            except RotationError:
+                continue
+            await _refresh_saved(updated)
+            if manual or _remaining(buckets, group, datetime.now(UTC)) is True:
+                candidates = [updated]
+                break
+        else:
+            raise RotationError("No saved account could be verified before restarting the IDE.")
+        roots = {window.surface}
+        if desktop is not None and antigravity_app.processes(desktop):
+            roots.add("antigravity")
+        for surface in roots:
+            if not await asyncio.to_thread(conversations_idle, Path.home() / ".gemini" / surface):
+                raise AccountManagerError(antigravity_ide.UNSAFE)
+        _require_clients_closed(executable, desktop, window)
+    else:
         _require_clients_closed(executable, desktop)
-        if before_close is not None and not await before_close():
-            return Rotation(current.email, False)
-        report("close_app", "Closing Antigravity App…")
-        reopen = await antigravity_app.close_for_switch(desktop)
+    if before_close is not None and not await before_close():
+        return Rotation(current.email, False)
+    if _current().email != current.email:
+        raise RotationError("The Antigravity account changed before rotation.")
+    reopen = False
+    restore_ide = False
     result: Rotation | None = None
     session_unavailable = False
     try:
+        if window is not None:
+            report("close_ide", "Closing Antigravity IDE…")
+            await antigravity_ide.close(window)
+            restore_ide = True
+            _require_clients_closed(executable, desktop)
+            if desktop is not None and antigravity_app.processes(desktop):
+                if not await asyncio.to_thread(
+                    conversations_idle, Path.home() / ".gemini/antigravity"
+                ):
+                    raise AccountManagerError(antigravity_ide.UNSAFE)
+        if desktop is not None:
+            report("close_app", "Closing Antigravity App…")
+            reopen = await antigravity_app.close_for_switch(desktop)
         original = _current()
         if original.email != current.email:
             raise RotationError("The Antigravity account changed before rotation.")
@@ -448,15 +502,26 @@ async def _switch(
                 "Quota is exhausted and no captured account has verified quota for this group."
             )
     finally:
-        if desktop is not None and (reopen or (manual and result is not None)):
-            report("reopen_app", "Reopening Antigravity App…")
-            try:
-                antigravity_app.reopen(desktop)
-            except AccountManagerError:
-                log.warning("Antigravity switch could not reopen the app")
-                if not manual or result is None:
-                    raise
-                result = Rotation(result.email, True, result.continued, reopen_failed=True)
+        try:
+            if desktop is not None and (reopen or (ide is None and manual and result is not None)):
+                report("reopen_app", "Reopening Antigravity App…")
+                try:
+                    antigravity_app.reopen(desktop)
+                except AccountManagerError:
+                    log.warning("Antigravity switch could not reopen the app")
+                    if not manual or result is None:
+                        raise
+                    result = Rotation(result.email, True, result.continued, reopen_failed=True)
+        finally:
+            if window is not None and restore_ide:
+                report("reopen_ide", "Reopening Antigravity IDE…")
+                antigravity_ide.reopen(window)
+                if result is not None:
+                    await antigravity_ide.verify_reopened(window)
+                    if _current().email != result.email:
+                        raise RotationError(
+                            "The Antigravity account changed during the IDE restart."
+                        )
     assert result is not None
     log.info(
         "Antigravity switch completed manual=%s elapsed_ms=%.0f",
@@ -466,9 +531,11 @@ async def _switch(
     return result
 
 
-async def rotate(executable: Path, group: str, desktop: Path | None = None) -> Rotation:
+async def rotate(
+    executable: Path, group: str, desktop: Path | None = None, *, ide: Path | None = None
+) -> Rotation:
     with _locked():
-        return await _rotate(executable, group, desktop)
+        return await _rotate(executable, group, desktop, ide=ide)
 
 
 async def refresh_quota(
@@ -488,6 +555,7 @@ async def switch_saved(
     target: str,
     desktop: Path | None,
     *,
+    ide: Path | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> Rotation:
     try:
@@ -496,7 +564,9 @@ async def switch_saved(
             if current.email == target:
                 log.info("Antigravity manual switch: destination already active")
                 return Rotation(current.email, False)
-            return await _switch(executable, current, group, desktop, target, progress=progress)
+            return await _switch(
+                executable, current, group, desktop, target, ide=ide, progress=progress
+            )
     except Exception as error:
         log.warning("Antigravity manual switch failed error=%s", type(error).__name__)
         raise
@@ -558,14 +628,55 @@ async def _continue_interrupted(
         raise
 
 
-async def continue_desktop(executable: Path, desktop: Path, expected_email: str) -> Rotation:
+async def continue_desktop(
+    executable: Path, desktop: Path | None, expected_email: str, *, ide: Path | None = None
+) -> Rotation:
     with _locked():
         current = _current()
-        if current.email != expected_email or not antigravity_app.processes(desktop):
-            return Rotation(current.email, False)
-        turn = await pending_turn("antigravity", current.email)
+        unchanged = Rotation(current.email, False)
+        if current.email != expected_email:
+            return unchanged
+        turn = await pending_turn("antigravity", current.email, include_ide=ide is not None)
         if turn is None:
-            return Rotation(current.email, False)
+            return unchanged
+        if ide is not None and antigravity_app.processes(ide):
+            # 2.10 may store both App and IDE conversations under "antigravity".
+            # Never replay a turn into an ambiguous client.
+            window = await antigravity_ide.inspect_window(ide)
+            if (
+                turn.data_dir != window.surface
+                or turn.workspace.resolve() != window.folder.resolve()
+            ):
+                raise AccountManagerError(antigravity_ide.UNSAFE)
+
+            async def still_idle() -> bool:
+                return (
+                    await pending_turn("antigravity", current.email, include_ide=True) == turn
+                    and await asyncio.to_thread(desktop_is_idle, turn, Path.home() / ".gemini")
+                    and await antigravity_ide.inspect_window(ide) == window
+                )
+
+            if not await still_idle():
+                return unchanged
+            remaining = await _quota(executable, current.email, turn.group)
+            if remaining is not False:
+                if remaining is True:
+                    await set_state(turn, "pending", "needs_review")
+                return unchanged
+
+            async def claim() -> bool:
+                # Persist before shutdown so a crash cannot trigger a second restart.
+                return await still_idle() and await set_state(turn, "pending", "needs_review")
+
+            return await _switch(
+                executable, current, turn.group, desktop, ide=ide, before_close=claim
+            )
+        if (
+            turn.surface != "antigravity"
+            or desktop is None
+            or not antigravity_app.processes(desktop)
+        ):
+            return unchanged
         return await _continue_interrupted(executable, current, turn, desktop=desktop)
 
 

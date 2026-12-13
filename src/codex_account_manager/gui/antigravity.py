@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shlex
 import shutil
@@ -11,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
 
+import psutil
 from PySide6.QtCore import QProcess, QSignalBlocker, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QPalette
 from PySide6.QtWidgets import (
@@ -65,7 +67,7 @@ from codex_account_manager.gui.design import make_icon
 from codex_account_manager.gui.i18n import format_timestamp, tr
 from codex_account_manager.gui.view_base import BaseView, page_panel, table_widget, view_header
 from codex_account_manager.gui.widgets import ComboBox, ToggleSwitch, label
-from codex_account_manager.platform import antigravity_app
+from codex_account_manager.platform import antigravity_app, antigravity_ide
 
 AUTH_GUIDE = "https://antigravity.google/docs/install/"
 DOWNLOADS = "https://antigravity.google/download"
@@ -185,6 +187,8 @@ class AntigravityView(BaseView):
         self._manual_switch: tuple[str, str, float] | None = None
         self._switch_progress.connect(self._show_switch_progress)
         self._checking_interruption = False
+        self._next_interruption = 0.0
+        self._next_status = 0.0
         self._monitoring_enabled = False
         self._active_email: str | None = None
         self._backup_due: dict[str, float] = {}
@@ -342,15 +346,29 @@ class AntigravityView(BaseView):
         self.auto_switch.setEnabled(False)
         auto_label = _text(tr("Auto-switch"))
         auto_label.setBuddy(self.auto_switch)
+        actions.addStretch()
         actions.addWidget(auto_label)
         actions.addWidget(self.auto_switch)
-        actions.addStretch()
         layout.addLayout(actions)
+        clients = QHBoxLayout()
+        self.client_status = _text("")
+        clients.addWidget(self.client_status, 1)
+        self.open_ide = QPushButton(tr("Open IDE"))
+        self.open_ide.clicked.connect(lambda: self._open_client(self, ide=True))
+        clients.addWidget(self.open_ide)
+        self.manage_ide = ToggleSwitch(tr("Manage IDE"))
+        self.manage_ide.setChecked(antigravity_ide.enabled())
+        self.manage_ide.toggled.connect(self._toggle_ide)
+        manage_label = _text(tr("Manage IDE"))
+        manage_label.setBuddy(self.manage_ide)
+        clients.addWidget(manage_label)
+        clients.addWidget(self.manage_ide)
+        layout.addLayout(clients)
         help_row = QHBoxLayout()
         help_row.addWidget(
             _text(
                 tr(
-                    "QuotaCrew restarts Antigravity App to switch. Close its IDE and any separate CLI sessions first."
+                    "Switching restarts managed apps. Save files and close terminals and separate CLI sessions first."
                 )
             ),
             1,
@@ -374,6 +392,70 @@ class AntigravityView(BaseView):
         self.interruption_timer.timeout.connect(self._poll_interrupted_turn)
         self.auto_switch.toggled.connect(self._toggle_auto_switch)
         return panel
+
+    def _ide_options(self) -> dict[str, Path]:
+        app = antigravity_ide.executable() if self.manage_ide.isChecked() else None
+        return {"ide": app} if app else {}
+
+    def _toggle_ide(self, enabled: bool) -> None:
+        def reset() -> None:
+            with QSignalBlocker(self.manage_ide):
+                self.manage_ide.setChecked(antigravity_ide.enabled())
+
+        if not enabled:
+            try:
+                antigravity_ide.set_enabled(False)
+            except OSError:
+                reset()
+                self._rotation_message(tr("Could not save IDE preferences."))
+            return
+        app = antigravity_ide.executable()
+        if (
+            app is None
+            or self.rotation_busy
+            or QMessageBox.question(
+                self,
+                tr("Manage IDE"),
+                tr(
+                    "Install QuotaCrew IDE Guard for this Windows user? Switching may restart one trusted local folder. IDE chats will not be replayed."
+                ),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            reset()
+            return
+        reset()
+
+        async def install():
+            await asyncio.to_thread(antigravity_ide.install_guard, app)
+            antigravity_ide.set_enabled(True)
+
+        def installed(_):
+            reset()
+            return tr("IDE Guard installed. Reload Antigravity IDE when ready.")
+
+        self._run_rotation_action(install(), installed)
+
+    def _refresh_clients(self) -> None:
+        if sys.platform != "win32" or monotonic() < self._next_status:
+            return
+        self._next_status = monotonic() + 15
+        ide = antigravity_ide.executable()
+        self.manage_ide.setEnabled(
+            not self.rotation_busy and (ide is not None or self.manage_ide.isChecked())
+        )
+        names = {(proc.info["name"] or "").casefold() for proc in psutil.process_iter(["name"])}
+        clients = []
+        for name, file in (
+            ("Desktop", "antigravity.exe"),
+            ("IDE", "antigravity ide.exe"),
+            ("agy", "agy.exe"),
+        ):
+            if file in names:
+                clients.append(name)
+        self.client_status.setText(tr("Running: {apps}", apps=" · ".join(clients) or "—"))
 
     def set_monitoring_enabled(self, enabled: bool) -> None:
         self._monitoring_enabled = enabled
@@ -558,6 +640,9 @@ class AntigravityView(BaseView):
             and email == self._active_email
         ):
             desktop = antigravity_executable()
+            ide = antigravity_ide.executable()
+            if ide and antigravity_app.processes(ide):
+                return  # A running editor requires an interrupted turn, not a passive quota poll.
             if desktop is None or not antigravity_app.processes(desktop):
                 self._check_rotation()
 
@@ -565,6 +650,7 @@ class AntigravityView(BaseView):
         email = self._active_email
         if (
             self._checking_interruption
+            or monotonic() < self._next_interruption
             or self.rotation_busy
             or not email
             or not self._monitoring_enabled
@@ -582,15 +668,20 @@ class AntigravityView(BaseView):
             self._checking_interruption = False
             self._rotation_message(tr(str(exc)))
 
-        self.runner.submit(pending_turn("antigravity", email), observed, failed)
+        self.runner.submit(
+            pending_turn("antigravity", email, include_ide=self.manage_ide.isChecked()),
+            observed,
+            failed,
+        )
 
     def _resume_desktop(self, email: str) -> None:
         desktop = antigravity_executable()
-        if desktop is None or self.rotation_busy or email != self._active_email:
+        options = self._ide_options()
+        if (desktop is None and not options) or self.rotation_busy or email != self._active_email:
             return
 
         async def resume() -> Rotation:
-            return await continue_desktop(find_cli(), desktop, email)
+            return await continue_desktop(find_cli(), desktop, email, **options)
 
         def observed(result: Rotation) -> str:
             if result.continued:
@@ -604,7 +695,12 @@ class AntigravityView(BaseView):
             return self._active_message(result.email, message)
 
         self._rotation_message(tr("Checking Antigravity quota…"))
-        self._run_rotation_action(resume(), observed)
+
+        def completed(success: bool, _message: str) -> None:
+            if not success:
+                self._next_interruption = monotonic() + 30
+
+        self._run_rotation_action(resume(), observed, completed)
 
     def _rotation_message(self, message: str) -> None:
         self.rotation_feedback.setText(message)
@@ -639,6 +735,7 @@ class AntigravityView(BaseView):
         self._rotation_busy = True
         self._background_quota = background_quota
         self.capture.setEnabled(False)
+        self.manage_ide.setEnabled(False)
         self.check_switch.setEnabled(False)
         self._enable_account_actions(self._select_profile())
         self._enable_quota_refresh(self._select_profile())
@@ -649,6 +746,9 @@ class AntigravityView(BaseView):
             if on_finished is not None:
                 on_finished(success, message)
             self.capture.setEnabled(True)
+            self.manage_ide.setEnabled(
+                antigravity_ide.executable() is not None or self.manage_ide.isChecked()
+            )
             self.check_switch.setEnabled(True)
             self._enable_account_actions(self._select_profile())
             self._enable_quota_refresh(self._select_profile())
@@ -742,8 +842,10 @@ class AntigravityView(BaseView):
             return
         group = self.model_group.currentData()
 
+        options = self._ide_options()
+
         async def check() -> Rotation:
-            return await rotate(find_cli(), group, antigravity_executable())
+            return await rotate(find_cli(), group, antigravity_executable(), **options)
 
         self._rotation_message(tr("Checking Antigravity quota…"))
         self._run_rotation_action(
@@ -756,6 +858,8 @@ class AntigravityView(BaseView):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        self._next_status = 0.0
+        self._refresh_clients()
         self.timer.start()
 
     def hideEvent(self, event) -> None:
@@ -763,6 +867,8 @@ class AntigravityView(BaseView):
         super().hideEvent(event)
 
     def refresh(self) -> None:
+        if self.isVisible():
+            self._refresh_clients()
         if not self._busy:
             self._busy = True
             self.runner.submit(self.store.list(), self._loaded, self._failed)
@@ -1175,7 +1281,7 @@ class AntigravityView(BaseView):
                 self,
                 tr("Switch Antigravity account"),
                 tr(
-                    "Switch to {account}? Antigravity App will restart if open. Finish any running work first.",
+                    "Switch to {account}? Managed apps may restart. Finish running work first.",
                     account=profile.email,
                 ),
             )
@@ -1202,6 +1308,8 @@ class AntigravityView(BaseView):
             "Antigravity manual switch dispatched wait_ms=%.0f", (monotonic() - requested) * 1000
         )
 
+        options = self._ide_options()
+
         async def activate() -> Rotation:
             return await switch_saved(
                 find_cli(),
@@ -1209,6 +1317,7 @@ class AntigravityView(BaseView):
                 email,
                 antigravity_executable(),
                 progress=self._switch_progress.emit,
+                **options,
             )
 
         def observed(result: Rotation) -> str:
@@ -1227,8 +1336,10 @@ class AntigravityView(BaseView):
         self._rotation_message(tr("Switching Antigravity sign-in…"))
         self._run_rotation_action(activate(), observed, finished)
 
-    def _open_client(self, dialog: QWidget) -> None:
-        path = antigravity_executable()
+    def _open_client(self, dialog: QWidget, *, ide: bool = False) -> None:
+        path = antigravity_ide.executable() if ide else antigravity_executable()
+        if path is None and not ide:
+            path = antigravity_ide.executable()
         try:
             if path is not None:
                 if sys.platform == "win32":

@@ -78,6 +78,10 @@ def main() -> None:
     ):
         if required not in notices:
             raise RuntimeError(f"Missing binary license notice: {required}")
+    guard = internal / "codex_account_manager/platform/ide_guard"
+    for name in ("extension.js", "extension.vsixmanifest", "package.json"):
+        if not (guard / name).is_file():
+            raise RuntimeError(f"Missing Antigravity IDE Guard asset: {name}")
     qt = internal / "PySide6"
     unexpected = {p.name for p in qt.glob("Qt6*.dll")} - {
         "Qt6Core.dll",

@@ -1,5 +1,11 @@
 # Changelog
 
+## Fork — Unreleased
+
+- Add optional Windows support for a single trusted local folder in the standalone Antigravity IDE. Open the editor from QuotaCrew and enable Manage IDE to install the bundled workspace guard.
+- Check the destination before restarting the editor, wait for idle conversations, block unsafe workspace restarts and verify the reopened folder and hub sign-in state.
+- Handle quota interruptions in shared and separate IDE storage. Leave IDE chat continuation to the user when the origin cannot be verified.
+
 ## Fork — 2026-12-04
 
 - Redeem a Codex usage reset credit directly from the reset-credit details on Overview or My accounts, with account confirmation and asynchronous progress.

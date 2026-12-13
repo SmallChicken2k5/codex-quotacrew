@@ -1,0 +1,11 @@
+{
+  "name": "ide-guard",
+  "publisher": "quotacrew",
+  "version": "1.0.0",
+  "displayName": "QuotaCrew IDE Guard",
+  "description": "Reports local workspace readiness to QuotaCrew before a sign-in change.",
+  "engines": { "vscode": "^1.95.0" },
+  "extensionKind": ["ui"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.js"
+}

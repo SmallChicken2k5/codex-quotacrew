@@ -81,7 +81,18 @@ You can also select **Save current sign-in** directly from the Antigravity tab. 
 
 After saving two sign-ins, enable **Auto-switch** and keep QuotaCrew monitoring active. QuotaCrew registers an Antigravity Stop hook to detect interrupted App conversations. When the App reports a model quota error and a fresh quota check confirms it, QuotaCrew waits for conversations to become idle, verifies a backup sign-in, and attempts one continuation in the original conversation. QuotaCrew reopens the App when the continuation finishes. To switch on demand, select a model group and choose **Check quota and switch**. Use **Connect CLI** to receive quota from an interactive `agy` session. If you use a custom Antigravity status line, save its command before replacing it.
 
-Select a saved account and choose **Switch now** to activate it immediately. QuotaCrew asks Antigravity App to quit normally and reopens it after activating the saved session. Quota-driven switching also restarts the App when a change is needed. Close the Antigravity IDE and any independent `agy` sessions before switching because they share the Windows sign-in. QuotaCrew checks each candidate with `/usage` and restores the original sign-in if no candidate can be used.
+Select a saved account and choose **Switch now** to activate it immediately. QuotaCrew asks Antigravity App to quit normally and reopens it after activating the saved session. Quota-driven switching also restarts the App when a change is needed. Close independent `agy` sessions before switching. Close the standalone IDE too unless you enable **Manage IDE** as described below. QuotaCrew checks each candidate with `/usage` and restores the original sign-in if no candidate can be used.
+
+#### Standalone Antigravity IDE on Windows
+
+Select **Antigravity → Open IDE** to launch the editor. **Manage IDE** is off by default. Enabling it asks to install the bundled **QuotaCrew IDE Guard** extension under your Windows account. Reload the IDE after installation. Open one trusted local project folder in the default profile. Leave workspace trust enabled and only trust projects you recognize.
+
+- **Switch now** uses the selected saved account. **Check quota and switch** checks the selected model group first. When the editor is open, QuotaCrew checks the destination in an isolated profile, asks the IDE to close normally, switches the shared Windows sign-in and reopens the same folder. An open Antigravity App also restarts.
+- For automatic switching, save at least two sign-ins and enable monitoring and **Auto-switch**. With the IDE running, a periodic quota reading alone cannot restart the editor. QuotaCrew requires a recent quota interruption for the open project and a fresh check of the affected model group. If the IDE shares conversation storage with the App, QuotaCrew treats the source as ambiguous. Review the conversation yourself after switching. QuotaCrew does not send another IDE prompt.
+- Save changes and close terminals, tasks and debugging sessions first. Multiple windows, remote folders, workspace files and missing readiness reports block the switch. QuotaCrew does not force-quit the editor. Reopening a folder does not restore running processes.
+- IDE Guard responds locally with the extension host process ID and either the project folder or a reason to wait. It does not read file contents. Disable **Manage IDE** to stop automatic editor restarts. To remove the companion, uninstall **QuotaCrew IDE Guard** in the IDE Extensions panel.
+
+See [IDE switching diagnostics](docs/troubleshooting.md#antigravity-ide-on-windows) for recovery steps.
 
 From a terminal, close Antigravity clients before using `cx antigravity rotate gemini` or `cx antigravity rotate 3p` to check and switch by group. Use `cx antigravity capture` to save a sign-in. `--agy` accepts an explicit path to `agy.exe`.
 

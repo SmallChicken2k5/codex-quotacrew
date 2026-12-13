@@ -70,6 +70,9 @@ quotacrew = "codex_account_manager.gui.tray_main:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"codex_account_manager.platform" = ["ide_guard/*"]
+
 [tool.setuptools.data-files]
 "share/quotacrew" = ["PRIVACY.html"]
 

@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import time
 from typing import BinaryIO, TextIO
@@ -17,6 +17,7 @@ from codex_account_manager.core.files import atomic_write
 from codex_account_manager.core.paths import paths
 from codex_account_manager.storage.database import connect
 
+SHARED_IDE = "antigravity-shared-ide"
 HOOK_NAME = "quotacrew-quota-continuation"
 HOOK_COMMAND = "antigravity-stop"
 EVENT_MAX_AGE = 180
@@ -45,6 +46,10 @@ class InterruptedTurn:
     email: str
     model: str
     workspace: Path
+
+    @property
+    def data_dir(self) -> str:
+        return "antigravity" if self.surface == SHARED_IDE else self.surface
 
     @property
     def group(self) -> str:
@@ -141,7 +146,7 @@ def parse_stop(data: object, email: str, gemini: Path) -> InterruptedTurn | None
         or last_input == CONTINUE_PROMPT
     ):
         return None
-    for surface in ("antigravity", "antigravity-cli"):
+    for surface in ("antigravity", "antigravity-ide", "antigravity-cli"):
         expected = transcript(gemini / surface, session_id)
         full = expected.with_name("transcript_full.jsonl")
         actual = Path(path).expanduser().resolve()
@@ -172,6 +177,13 @@ def stop_hook(stdin: BinaryIO, stdout: TextIO) -> None:
         turn = parse_stop(data, _current().email, Path.home() / ".gemini")
         if turn is None:
             return
+        # Some IDE versions share the App log. Remember that ambiguity even
+        # when the editor exits between the hook and the next GUI poll.
+        if turn.surface == "antigravity":
+            from codex_account_manager.platform import antigravity_ide
+
+            if antigravity_ide.running():
+                turn = replace(turn, surface=SHARED_IDE)
         with closing(sqlite3.connect(paths.db_path, timeout=2)) as db, db:
             db.execute(
                 "INSERT OR IGNORE INTO antigravity_continuations VALUES (?, ?, ?, 'pending', ?, ?, ?, ?)",
@@ -185,22 +197,30 @@ def stop_hook(stdin: BinaryIO, stdout: TextIO) -> None:
 
 
 async def pending_turn(
-    surface: str, email: str, *, session_id: str | None = None
+    surface: str, email: str, *, session_id: str | None = None, include_ide: bool = False
 ) -> InterruptedTurn | None:
     async with connect() as db:
         rows = list(
             await (
                 await db.execute(
-                    "SELECT session_id, step_index, model, workspace FROM antigravity_continuations "
-                    "WHERE surface = ? AND email = ? AND state = 'pending' AND updated_at >= ? "
+                    "SELECT surface, session_id, step_index, model, workspace FROM antigravity_continuations "
+                    "WHERE surface IN (?, ?, ?) AND email = ? AND state = 'pending' AND updated_at >= ? "
                     "AND (? IS NULL OR session_id = ?) ORDER BY updated_at DESC LIMIT 2",
-                    (surface, email, int(time()) - EVENT_MAX_AGE, session_id, session_id),
+                    (
+                        surface,
+                        "antigravity-ide" if include_ide else surface,
+                        SHARED_IDE if include_ide else surface,
+                        email,
+                        int(time()) - EVENT_MAX_AGE,
+                        session_id,
+                        session_id,
+                    ),
                 )
             ).fetchall()
         )
     if len(rows) != 1:
         return None
-    ident, index, model, workspace = rows[0]
+    surface, ident, index, model, workspace = rows[0]
     return InterruptedTurn(surface, ident, index, email, model, Path(workspace))
 
 
@@ -225,8 +245,11 @@ async def remember_turn(turn: InterruptedTurn) -> None:
 
 
 def desktop_is_idle(turn: InterruptedTurn, gemini: Path) -> bool:
+    return conversations_idle(gemini / turn.data_dir, turn)
+
+
+def conversations_idle(root: Path, turn: InterruptedTurn | None = None) -> bool:
     """Refuse to close Desktop while any conversation or a newer user turn is active."""
-    root = gemini / turn.surface
     path = root / "conversation_summaries.db"
     try:
         with closing(
@@ -236,6 +259,8 @@ def desktop_is_idle(turn: InterruptedTurn, gemini: Path) -> bool:
                 "SELECT 1 FROM conversation_summaries WHERE status IS NULL "
                 "OR status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle = 1 LIMIT 1"
             ).fetchone()
+            if turn is None:
+                return busy is None
             own = db.execute(
                 "SELECT last_user_input_step_index FROM conversation_summaries WHERE conversation_id = ?",
                 (turn.session_id,),

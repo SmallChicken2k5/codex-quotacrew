@@ -40,3 +40,14 @@ MSIX LocalCache. Launch QuotaCrew from its desktop or Start menu shortcut.
 System check displays the resolved physical data directory. Compare that path
 before restoring a backup; do not merge credential folders by filename or replace
 one database with another without verifying account identities.
+
+## Antigravity IDE on Windows
+
+| Symptom | Action |
+| --- | --- |
+| Manage IDE is unavailable | Install the standalone Windows editor in its default per-user or system location. Wait for any quota check to finish. |
+| IDE Guard does not respond | Confirm the extension is enabled in the default profile. Reload the editor with one trusted local folder. A separate editor profile, another Windows session or a remote workspace can prevent detection. |
+| Switch waits for the editor | Save all files, finish pending approvals and agent work, and close terminals and debug sessions. Close separate `agy` sessions. The editor's own `agy --hub` process is expected. |
+| No automatic switch | Check monitoring, Auto-switch and Manage IDE. The event must identify the open folder and original turn. Multiple pending errors, unavailable quota data and an uncertain sign-in prevent automatic switching. Use Check quota and switch after saving your work. |
+| Restart interrupted | Check the signed-in address in Antigravity before sending anything. If needed, close the clients normally and use Switch now to restore your saved account. Reopen the original folder and review the last agent action before retrying. |
+| IDE conversation stopped | IDE conversations do not resume automatically. The App and IDE can share a transcript directory. Check the original chat before continuing to avoid duplicate actions. |

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">
+  <Metadata>
+    <Identity Language="en-US" Id="ide-guard" Version="1.0.0" Publisher="quotacrew" />
+    <DisplayName>QuotaCrew IDE Guard</DisplayName>
+    <Description>Local workspace readiness checks for QuotaCrew.</Description>
+    <Properties><Property Id="Microsoft.VisualStudio.Code.Engine" Value="^1.95.0" /></Properties>
+  </Metadata>
+  <Installation><InstallationTarget Id="Microsoft.VisualStudio.Code" /></Installation>
+  <Dependencies />
+  <Assets><Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" /></Assets>
+</PackageManifest>
