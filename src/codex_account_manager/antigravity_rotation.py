@@ -185,6 +185,8 @@ def _require_clients_closed(
 
 
 def _write_credential(target: str, blob: bytes) -> None:
+    if sys.platform != "win32":
+        raise RotationError("Experimental Antigravity rotation requires Windows.")
     import win32cred
 
     # pywin32's writer converts its input to UTF-16. Antigravity uses UTF-8 bytes.
